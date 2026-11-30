@@ -142,6 +142,19 @@ opsx-build lima run -- preflight
 opsx-build lima run -- execute
 ```
 
+Lima selects `--permission-mode=bypassPermissions` for campaign runs,
+including autoconfigure and resume. The host launcher passes it to existing
+clones, and updated guest wrappers also use it when run directly. This takes precedence over the mode
+recorded in `opsx-build.md`, including `auto` saved by an older autoconfigure.
+Claude skips tool approval prompts and the auto-mode classifier. Codex uses
+`danger-full-access` with approval policy `never`. OpenCode's unattended
+adapter approves permission requests, and its interactive launcher passes
+`--auto`. OpenCode still honors explicit denials in its own configuration.
+The VM and nono still enforce the configured boundary.
+To use Claude's classifier for one run, pass the mode explicitly, for example
+`opsx-build lima run -- --permission-mode=auto --resume`. Claude's contract
+preflight continues to use its plan-mode reviewer.
+
 If you ran `bootstrap` separately and it completed, start delivery with
 `opsx-build lima run -- --loop advance`. Pass the same supplied-contract
 options to both commands if they are absent from `opsx-build.md`. To continue

@@ -5,7 +5,7 @@ if [[ $# == 1 && $1 == --network-policy-version ]]; then
   exit
 fi
 export OPSX_BUILD_APPROVED_NETWORK=/etc/opsx-build/campaign-network.json
-network_args=()
+network_args=(--allow-cwd)
 if [[ -f "$OPSX_BUILD_APPROVED_NETWORK" ]]; then
   hosts=$(/usr/bin/jq -r '.http_hosts | keys[]' "$OPSX_BUILD_APPROVED_NETWORK")
   while IFS= read -r host; do
@@ -13,4 +13,5 @@ if [[ -f "$OPSX_BUILD_APPROVED_NETWORK" ]]; then
   done <<< "$hosts"
 fi
 exec nono run --profile "$HOME/.local/share/campaign-builder/network.json" \
-  "${network_args[@]}" --allow-cwd -- opsx-build --no-harness-sandbox "$@"
+  "${network_args[@]}" -- opsx-build \
+  --no-harness-sandbox --permission-mode=bypassPermissions "$@"

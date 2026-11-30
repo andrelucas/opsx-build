@@ -353,7 +353,9 @@ pub fn run_cli() -> Result<Option<i32>> {
     }
 }
 
-fn run_guest(campaign: &Campaign, dir: &str, args: Vec<String>) -> Result<i32> {
+fn run_guest(campaign: &Campaign, dir: &str, mut args: Vec<String>) -> Result<i32> {
+    // Existing clones can have an older guest wrapper. Keep the operator's own flags last.
+    args.insert(0, "--permission-mode=bypassPermissions".into());
     let status = if campaign.resources.claude_subscription && !campaign.env.contains(CLAUDE_TOKEN) {
         run_with_claude_token(&campaign.instance, dir, args)?
     } else {

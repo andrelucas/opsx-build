@@ -123,6 +123,62 @@ impl Drop for Fixture {
 }
 
 #[test]
+fn lima_wrapper_resolves_permissions_for_each_harness() {
+    let fixture = Fixture::new();
+    fixture.init_git();
+    let bin = fixture.root.join("bin");
+    fs::write(bin.join("claude"), "#!/bin/sh\nexit 0\n").unwrap();
+    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_opsx-build"), bin.join("opsx-build")).unwrap();
+    let nono = bin.join("nono");
+    fs::write(
+        &nono,
+        "#!/bin/sh\nwhile [ \"$1\" != -- ]; do shift; done\nshift\nunset OPSX_BUILD_APPROVED_NETWORK\nexec \"$@\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(nono, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::write(fixture.root.join("campaign/opsx-build.md"),
+        "<!-- opsx-build:arguments -->\n```json\n[\"--permission-mode=auto\"]\n```\n<!-- /opsx-build:arguments -->\n").unwrap();
+    for (backend, mode, expected) in [
+        ("claude", None, "--permission-mode bypassPermissions"),
+        ("claude", Some("auto"), "--permission-mode auto"),
+        (
+            "codex",
+            None,
+            "--sandbox danger-full-access --ask-for-approval never",
+        ),
+        ("opencode", None, "--auto"),
+    ] {
+        let mut command = Command::new("bash");
+        command
+            .arg(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/lima/guest/bin/opsx-campaign"
+            ))
+            .current_dir(fixture.root.join("campaign"))
+            .env(
+                "PATH",
+                format!("{}:{}", bin.display(), std::env::var("PATH").unwrap()),
+            )
+            .args([
+                "--no-config",
+                "--interactive",
+                "--dry-run",
+                "--worker-command=/bin/echo",
+            ])
+            .arg(format!("--worker-backend={backend}"));
+        if let Some(mode) = mode {
+            command.arg(format!("--permission-mode={mode}"));
+        }
+        let result = command.output().unwrap();
+        let output = String::from_utf8_lossy(&result.stderr);
+        assert!(
+            result.status.success() && output.contains(expected),
+            "{backend}: {output}"
+        );
+    }
+}
+
+#[test]
 fn configure_uses_plain_claude_and_saves_only_valid_accepted_settings() {
     let fixture = Fixture::new();
     let result = fixture.run("accept", &["configure"]);

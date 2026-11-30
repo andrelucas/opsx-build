@@ -70,7 +70,7 @@ case "$1" in
    cd "$TEST_GUEST" || exit 1
    case "$1" in
      ps) test ! -f ../busy || echo opsx-build; exit 0 ;;
-     mise) shift; echo "$*" >> ../calls; test ! -f "../fail-${4}"; exit $? ;;
+     mise) shift; echo "$*" >> ../calls; test ! -f "../fail-${5}"; exit $? ;;
    esac
    exec "$@" ;;
  copy)
@@ -303,7 +303,7 @@ fn sync_preserves_guest_work_across_edits_resume_and_export() {
     );
     assert_eq!(
         fs::read_to_string(f.root.join("calls")).unwrap(),
-        "exec -- opsx-campaign accept-changes\nexec -- opsx-campaign --resume\n"
+        "exec -- opsx-campaign --permission-mode=bypassPermissions accept-changes\nexec -- opsx-campaign --permission-mode=bypassPermissions --resume\n"
     );
     assert_eq!(
         git(&f.guest, &["merge-base", &correction, "HEAD"]),
@@ -417,7 +417,7 @@ fn sync_conflict_or_active_campaign_prevents_changes_and_resume() {
     assert!(!f.guest.join("extra").exists());
     assert_eq!(
         fs::read_to_string(f.root.join("calls")).unwrap(),
-        "exec -- opsx-campaign accept-changes\n"
+        "exec -- opsx-campaign --permission-mode=bypassPermissions accept-changes\n"
     );
 }
 

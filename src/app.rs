@@ -4031,7 +4031,10 @@ impl<U: Ui> App<U> {
         let command = build_interactive_opencode_command(
             repo,
             launcher,
-            self.cli.permission_mode == "auto",
+            matches!(
+                self.cli.permission_mode.as_str(),
+                "auto" | "bypassPermissions"
+            ),
             &self.cli.interactive_args,
             initial_prompt,
         );
