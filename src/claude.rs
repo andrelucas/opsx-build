@@ -3375,13 +3375,17 @@ printf '{"type":"result","subtype":"success","structured_output":{"opsx_status":
 
     #[cfg(unix)]
     #[test]
-    fn pending_check_can_outlive_reassessment_but_its_own_deadline_cancels_the_backend() {
+    fn pending_check_can_extend_a_request_until_its_wait_and_other_evidence_expire() {
         use crate::{
             operating_policy::{Policy, Run},
             usage::tests::RecordingUi,
         };
         for stage in ["Apply", "Repair"] {
-            for overdue in [false, true] {
+            // The harness returns its result after 1.3s. Either the request's
+            // original allowance or a still-valid tool wait can cover it.
+            for (request_seconds, wait_ms, completes) in
+                [(1, 3000, true), (3, 300, true), (1, 300, false)]
+            {
                 let directory =
                     std::env::temp_dir().join(format!("opsx-pending-check-{}", Uuid::new_v4()));
                 fs::create_dir_all(&directory).unwrap();
@@ -3394,7 +3398,6 @@ printf '{"type":"result","subtype":"success","structured_output":{"opsx_status":
                         .success()
                 );
                 let script = directory.join("agent.sh");
-                let wait_ms = if overdue { 300 } else { 3000 };
                 fs::write(&script, format!(r#"
 IFS= read -r prompt
 printf '%s\n' '{{"type":"assistant","message":{{"content":[{{"type":"tool_use","id":"check","name":"Bash","input":{{"command":"go test ./native","timeout":{wait_ms}}}}}]}}}}'
@@ -3407,7 +3410,7 @@ printf '%s\n' '{{"type":"result","subtype":"success","structured_output":{{"opsx
                 let run = Run::new(
                     &directory,
                     Policy {
-                        max_request_seconds: 1,
+                        max_request_seconds: request_seconds,
                         request_progress_grace_seconds: Some(1),
                         ..Policy::default()
                     },
@@ -3430,12 +3433,12 @@ printf '%s\n' '{{"type":"result","subtype":"success","structured_output":{{"opsx
                     stage,
                     StageProtocol::Worker,
                 );
-                if overdue {
-                    assert!(crate::operating_policy::is_stop(&result.unwrap_err()));
-                    assert!(started.elapsed() < Duration::from_secs(3));
-                } else {
+                if completes {
                     assert_eq!(result.unwrap().signal, StageSignal::Ready);
                     assert!(ui.records.lock().unwrap()[0].elapsed_ms > 1000);
+                } else {
+                    assert!(crate::operating_policy::is_stop(&result.unwrap_err()));
+                    assert!(started.elapsed() < Duration::from_secs(3));
                 }
                 drop(backend);
                 drop(ui);

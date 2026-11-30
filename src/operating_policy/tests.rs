@@ -99,17 +99,77 @@ fn pending_bounded_check_outlives_the_hour_and_expires_at_its_own_deadline() {
         // Several quiet checkpoints cannot forget the still-pending check.
         age_request(&guard, 5000);
         guard.poll().unwrap();
-        // A fresh file edit cannot keep an overdue check alive.
+        // The wait expires, but independent implementation work earns its own grace.
         fs::write(f.root.join("implementation.go"), "new code").unwrap();
         age_request(&guard, 6959);
+        guard.poll().unwrap();
+        assert!(guard.remaining_request_time() > Duration::from_secs(899));
+        age_request(&guard, 7860);
         assert!(is_stop(&guard.poll().unwrap_err()));
-        assert!(
-            f.report()["reason"]
-                .as_str()
-                .unwrap()
-                .contains("declared wait deadline")
-        );
+        assert_eq!(f.report()["trigger"], "request_timeout");
     }
+}
+
+#[test]
+fn metadata_availability_repair_collects_its_background_gate_after_a_poll_expires() {
+    use serde_json::json;
+
+    // Replay the Ludwig Repair dispatch using seconds since 20:16:12 GMT.
+    let f = Fixture::new(Policy::load(None, true).unwrap());
+    let guard = f.run.open(None).unwrap();
+    let mut usage = request(&f.root, "metadata-availability-repair-20261130");
+    usage.context.stage = Some("Repair".into());
+    guard.before_request(&usage).unwrap();
+    age_request(&guard, 18);
+    guard.observe_agent(&usage, "tool_call", json!({"call_id":"gate","name":"Bash","input":{
+        "command":"timeout 3500 python3 acceptance/check.py > /tmp/acc.log 2>&1; echo $?; tail -25 /tmp/acc.log",
+        "timeout":3_600_000
+    }}));
+    age_request(&guard, 618);
+    guard.observe_agent(
+        &usage,
+        "tool_result",
+        json!({"call_id":"gate","failed":false,
+        "exit_code":null,"output":"Moved to the background (ID: bamttmm82)."}),
+    );
+    age_request(&guard, 620);
+    guard.observe_agent(&usage, "tool_call", json!({"call_id":"wait","name":"Bash","input":{
+        "command":"while pgrep -f acceptance/check.py >/dev/null; do sleep 20; done; tail -25 /tmp/acc.log",
+        "timeout":600_000
+    }}));
+    // The gate exited 0 at 20:32:28. The model had not collected the result.
+    let output = f.root.join(".git/bamttmm82.output");
+    fs::write(&output, "[exited with code 0]").unwrap();
+    age_request(&guard, 1221);
+    guard.poll().unwrap();
+    assert_eq!(guard.remaining_request_time().as_secs() / 60, 39);
+    let ledger = f.ledger();
+    let pending = &ledger.requests[&usage.id].watchdog.as_ref().unwrap()["pending_checks"][0];
+    assert_eq!(pending["call_id"], "wait");
+    assert_eq!(pending["state"], "tool wait expired; awaiting result");
+    guard.observe_agent(
+        &usage,
+        "tool_result",
+        json!({"call_id":"wait","failed":true,
+        "exit_code":null,"output":"Wait timed out"}),
+    );
+    guard.observe_agent(
+        &usage,
+        "tool_call",
+        json!({"call_id":"collect","name":"Read",
+        "input":{"file_path":output}}),
+    );
+    guard.observe_agent(
+        &usage,
+        "tool_result",
+        json!({"call_id":"collect",
+        "output":fs::read_to_string(output).unwrap()}),
+    );
+    guard.poll().unwrap();
+    let ledger = f.ledger();
+    assert_eq!(ledger.stage_requests, 1);
+    assert!(ledger.requests[&usage.id].outcome.is_none());
+    assert!(ledger.requests[&usage.id].progress_extensions.is_empty());
 }
 
 #[test]
@@ -884,6 +944,7 @@ fn corpus_capture_preserves_watchdog_check_extension_and_its_expiry() {
         let mut usage = request(&fixture.root, "implementation");
         usage.context.stage = Some("Apply".into());
         guard.before_request(&usage).unwrap();
+        check_started(&guard, &usage, "expired-tool-wait", 100);
         let now = crate::run_summary::now_ms();
         {
             let mut active = guard.active_request.lock().unwrap();

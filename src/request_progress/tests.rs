@@ -130,7 +130,33 @@ fn unknown_check_deadlines_get_only_one_grace_window_from_start() {
     );
     assert!(!history.observe(Duration::from_secs(10), grace, "tool_call", &call));
     assert_eq!(history.allowance(Duration::from_secs(11), grace), None);
-    assert!(!history.expired(Duration::from_secs(11)));
+    assert!(!history.poll_wait_deadlines(Duration::from_secs(11)));
+}
+
+#[test]
+fn an_expired_wait_is_reassessed_once_and_only_a_late_exit_code_earns_result_grace() {
+    let repo = Repo::new();
+    let grace = Duration::from_secs(10);
+    for exit_code in [None, Some(0)] {
+        let mut history = History::new(&repo.0, None);
+        let end = Duration::from_secs(1);
+        let later = Duration::from_secs(2);
+        let call = json!({"call_id":"gate","name":"Bash","input":{"command":"go test ./...","timeout":1000}});
+        history.observe(Duration::ZERO, grace, "tool_call", &call);
+        assert!(history.poll_wait_deadlines(end));
+        assert!(!history.poll_wait_deadlines(later));
+        assert_eq!(history.allowance(later, grace), None);
+        history.observe(
+            later,
+            grace,
+            "tool_result",
+            &json!({"call_id":"gate","exit_code":exit_code}),
+        );
+        assert_eq!(
+            history.allowance(later, grace),
+            exit_code.map(|_| later + grace)
+        );
+    }
 }
 
 #[test]

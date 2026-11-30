@@ -81,9 +81,14 @@ tool wait limits do not make the same execution new. Completion is evidence of
 an observed result, including failure; transport success is not a test pass.
 
 A pending check may wait until its declared tool deadline, measured from its
-observed start, rather than from each reassessment. Completion releases that
-wait and permits only recent-result grace. If telemetry provides no wait bound,
-the pending observation gets only one grace window from its start. A missing
+observed start. When a tool wait expires, the watchdog reassesses the request.
+Within the original request allowance the agent can collect the result of the
+background task. Beyond that allowance the watchdog looks for independent
+evidence, such as a live check receipt, another eligible check still within its
+deadline, or recent implementation work. Once the allowance and supporting
+evidence have both expired, the watchdog stops the request. A late notification
+without a command exit code earns no additional time. If telemetry provides no
+wait bound, the pending observation gets only one grace window from its start. A missing
 result is not independent proof that an OS process is live. Prefer the check
 helper for exact command/runtime inputs, externally changing dependencies and
 independently observed process liveness. These rules are deterministic signals,

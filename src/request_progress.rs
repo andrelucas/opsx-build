@@ -188,6 +188,7 @@ struct Pending {
 pub(crate) struct History {
     roots: Vec<PathBuf>,
     sampled: Duration,
+    last_wait_poll: Duration,
     inputs: Option<String>,
     seen_inputs: BTreeSet<String>,
     seen_calls: BTreeSet<String>,
@@ -219,6 +220,7 @@ impl History {
         Self {
             roots,
             sampled: Duration::ZERO,
+            last_wait_poll: Duration::ZERO,
             seen_inputs: inputs.iter().cloned().collect(),
             inputs,
             seen_calls: BTreeSet::new(),
@@ -331,8 +333,9 @@ impl History {
             let Some(pending) = self.pending.remove(id) else {
                 return false;
             };
-            // Completion is an observation, not proof that the test passed.
-            if pending.eligible {
+            // An overdue wait can return a transport notification without a command result.
+            let wait_elapsed = pending.explicit_deadline && elapsed >= pending.deadline;
+            if pending.eligible && (!wait_elapsed || data["exit_code"].is_i64()) {
                 self.completed = Some(elapsed);
             }
             self.record(
@@ -347,18 +350,12 @@ impl History {
         false
     }
 
-    pub(crate) fn expired(&self, elapsed: Duration) -> bool {
+    pub(crate) fn poll_wait_deadlines(&mut self, elapsed: Duration) -> bool {
+        // Reassess once at expiry. Keep the call ID so a late result can still be collected.
+        let previous = std::mem::replace(&mut self.last_wait_poll, elapsed);
         self.pending
             .values()
-            .any(|p| p.explicit_deadline && elapsed >= p.deadline)
-    }
-
-    pub(crate) fn next_deadline(&self) -> Option<Duration> {
-        self.pending
-            .values()
-            .filter(|p| p.explicit_deadline)
-            .map(|p| p.deadline)
-            .min()
+            .any(|p| p.explicit_deadline && previous < p.deadline && p.deadline <= elapsed)
     }
 
     pub(crate) fn allowance(&self, elapsed: Duration, grace: Duration) -> Option<Duration> {
@@ -381,7 +378,11 @@ impl History {
             elapsed.as_millis().saturating_sub(e["elapsed_ms"].as_u64().unwrap_or(0) as u128) <= grace.as_millis()).collect::<Vec<_>>(),
             "inputs_available":self.inputs.is_some(),
             "pending_checks":self.pending.iter().map(|(id,p)|json!({"call_id":id,
-                "state":"awaiting_result; process liveness not independently established",
+                "state":if p.explicit_deadline && elapsed >= p.deadline {
+                    "tool wait expired; awaiting result"
+                } else {
+                    "awaiting_result; process liveness not independently established"
+                },
                 "fingerprint":p.fingerprint,"started_elapsed_ms":p.started.as_millis(),
                 "deadline_elapsed_ms":p.deadline.as_millis(),"explicit_deadline":p.explicit_deadline,
                 "new_execution_inputs":p.eligible})).collect::<Vec<_>>()})

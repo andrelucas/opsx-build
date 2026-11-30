@@ -720,21 +720,15 @@ impl Guard {
             .progress
             .as_ref()
             .map_or(Duration::from_secs(limit), |p| p.recheck_at);
+        let wait_expired = request
+            .history
+            .as_mut()
+            .is_some_and(|h| h.poll_wait_deadlines(elapsed));
+        let reassess = wait_expired || elapsed >= reassess_at;
         if let (Some(history), Some(grace)) = (request.history.as_mut(), grace) {
-            history.sample(elapsed, Duration::from_secs(grace), elapsed >= reassess_at);
+            history.sample(elapsed, Duration::from_secs(grace), reassess);
         }
-        let next_check = request
-            .progress
-            .as_ref()
-            .map_or(Duration::from_secs(limit), |progress| progress.recheck_at)
-            .min(
-                request
-                    .history
-                    .as_ref()
-                    .and_then(|h| h.next_deadline())
-                    .unwrap_or(Duration::MAX),
-            );
-        if elapsed < next_check {
+        if !reassess {
             return Ok(());
         }
         let progress_state = request
@@ -742,13 +736,21 @@ impl Guard {
             .as_ref()
             .zip(grace)
             .map(|(history, grace)| history.state(elapsed, Duration::from_secs(grace)));
-        if request
-            .history
-            .as_ref()
-            .is_some_and(|history| history.expired(elapsed))
-        {
+        if elapsed < Duration::from_secs(limit) {
+            // The tool wait ended inside the original request allowance.
             let id = request.id.clone();
             drop(active);
+            self.corpus.observe(|capture| {
+                capture.decision(
+                    "watchdog_reassessment",
+                    "continue",
+                    serde_json::json!({
+                        "reason": "tool_wait_expired_within_request_allowance",
+                        "evidence": progress_state,
+                        "active_elapsed_known_ms": self.elapsed_ms(),
+                    }),
+                )
+            });
             self.ledger
                 .lock()
                 .unwrap()
@@ -756,7 +758,7 @@ impl Guard {
                 .get_mut(&id)
                 .unwrap()
                 .watchdog = progress_state;
-            return self.stop("request_timeout", "a pending implementation check exceeded its declared wait deadline; its stage remains incomplete");
+            return self.save();
         }
         if let Some(grace) = grace
             && request.history.is_some()
@@ -888,9 +890,6 @@ impl Guard {
             .as_ref()
             .map_or(limit, |request| {
                 let elapsed = request.started.elapsed();
-                if request.history.as_ref().is_some_and(|h| h.expired(elapsed)) {
-                    return Duration::ZERO;
-                }
                 let observed = request
                     .history
                     .as_ref()
