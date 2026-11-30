@@ -442,7 +442,7 @@ impl StreamDashboard {
             }
             StreamItem::Subagent(text) => ("agent", Color::Blue, text),
             StreamItem::Reasoning(text) => ("thinking", Color::DarkGrey, text),
-            StreamItem::Tool(text) => ("tool", Color::Yellow, text),
+            StreamItem::Tool(text) => ("tool", Color::AnsiValue(stream_style::TOOL_LAVENDER), text),
             StreamItem::ToolResult(text) => ("result", Color::DarkGrey, text),
             StreamItem::Stdout(text) => ("stdout", Color::DarkGrey, text),
             StreamItem::Stderr(text) => ("stderr", Color::Yellow, text),
@@ -1590,7 +1590,12 @@ mod tests {
                     let visible = console::strip_ansi_codes(&rendered);
                     match line.source.as_ref().unwrap().text.as_str() {
                         "thinking" => assert_eq!(visible, "thinking Checking cargo test"),
-                        "tool" => assert_eq!(visible, "    tool Shell: rg '**/*.rs' src/my_file"),
+                        "tool" => {
+                            assert_eq!(visible, "    tool Shell: rg '**/*.rs' src/my_file");
+                            assert_eq!(line.source.as_ref().unwrap().color, Color::AnsiValue(141));
+                            assert!(line.text.contains("\x1b[38;5;141m"));
+                            assert!(line.text.contains("\x1b[36mrg "));
+                        }
                         _ => unreachable!(),
                     }
                 }

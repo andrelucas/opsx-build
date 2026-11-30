@@ -3,6 +3,8 @@ use pulldown_cmark::{Event, Parser, Tag, TagEnd};
 
 use crate::stream::StreamItem;
 
+pub(crate) const TOOL_LAVENDER: u8 = 141;
+
 #[derive(Clone, Copy)]
 pub(crate) enum TextFormat {
     Plain,
@@ -38,7 +40,10 @@ pub(crate) fn render(text: &str, format: TextFormat, styled: bool) -> String {
             };
             format!(
                 "{} {}",
-                style().yellow().bold().apply_to(format!("{name}:")),
+                style()
+                    .color256(TOOL_LAVENDER)
+                    .bold()
+                    .apply_to(format!("{name}:")),
                 style().cyan().apply_to(detail)
             )
         }

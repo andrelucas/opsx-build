@@ -490,7 +490,11 @@ impl Ui for TerminalUi {
             StreamItem::Codex(text) => ("codex", Style::new().cyan(), text),
             StreamItem::Reasoning(text) => ("thinking", Style::new().dim(), text),
             StreamItem::Subagent(text) => ("agent", Style::new().blue(), text),
-            StreamItem::Tool(text) => ("tool", Style::new().yellow(), text),
+            StreamItem::Tool(text) => (
+                "tool",
+                Style::new().color256(stream_style::TOOL_LAVENDER),
+                text,
+            ),
             StreamItem::ToolResult(text) => ("result", Style::new().dim(), text),
             StreamItem::Stdout(text) => ("stdout", Style::new().dim(), text),
             StreamItem::Stderr(text) => ("stderr", Style::new().yellow(), text),
