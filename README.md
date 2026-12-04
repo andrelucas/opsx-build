@@ -2609,6 +2609,14 @@ Each unattended stage asks Claude Code for schema-validated structured output.
 The result contains an `opsx_status` and a concise `summary`; Claude Code can
 re-prompt the model when its first result does not satisfy the schema.
 
+During streamed Verify, opsx-build retains a review once the top-level Claude
+session successfully acknowledges its matching `StructuredOutput` call. Claude
+has two seconds to finish normally. If background monitors keep the session
+open, opsx-build closes it and sends the report through the usual review
+validation. Repeated submissions of the same report share that window. A
+normal terminal result takes precedence, and final campaign acceptance runs
+separately.
+
 For older or compatibility-layer Claude CLIs that reject `--json-schema`,
 opsx-build falls back to final-line markers:
 

@@ -11,8 +11,10 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use serde_json::Value;
+mod verify_submission;
 #[cfg(test)]
 use uuid::Uuid;
+pub(crate) use verify_submission::VerifySubmission;
 
 use crate::{
     backend::{
@@ -1105,6 +1107,8 @@ impl<'a, U: Ui> ClaudeBackend<'a, U> {
         let transcript = TranscriptCursor::capture(self.repo, self.launcher, session.id());
         let mut use_schema = true;
         let mut first_attempt = true;
+        let mut submission = (self.stream_transport && protocol == StageProtocol::Verify)
+            .then(|| VerifySubmission::new(session.id().as_str()));
         let output = loop {
             let schema = use_schema.then(|| protocol.json_schema());
             let spec = build_claude_command_with_dirs(
@@ -1128,7 +1132,7 @@ impl<'a, U: Ui> ClaudeBackend<'a, U> {
             };
             let output = if first_attempt && output_format == ClaudeOutputFormat::StreamJson {
                 usage.before_request_with_prompt(prompt)?;
-                self.run_stage_command(&spec, activity, timeout, usage)?
+                self.run_stage_command(&spec, activity, timeout, usage, submission.as_mut())?
             } else {
                 usage.before_request_with_prompt(prompt)?;
                 self.runner.run(
@@ -1149,6 +1153,7 @@ impl<'a, U: Ui> ClaudeBackend<'a, U> {
                 }
                 break output;
             }
+            submission = None;
             if output_hit_token_limit(&output) {
                 return Ok(ClaudeAttempt::OutputLimit);
             }
@@ -1182,7 +1187,23 @@ impl<'a, U: Ui> ClaudeBackend<'a, U> {
         };
 
         let result = match output_format {
-            ClaudeOutputFormat::StreamJson => parse_claude_stream_output(&output.stdout),
+            ClaudeOutputFormat::StreamJson => {
+                let acknowledged = submission.and_then(VerifySubmission::into_result);
+                let expected_session = acknowledged.as_ref().and_then(|r| r.session_id.as_deref());
+                match parse_claude_stream_output(&output.stdout, expected_session) {
+                    Err(error) if is_missing_terminal_result(&error) => {
+                        if let Some(report) = acknowledged {
+                            self.ui.info(
+                                "Recovered the acknowledged Claude Verify report from the stream",
+                            );
+                            Ok(report)
+                        } else {
+                            Err(error)
+                        }
+                    }
+                    result => result,
+                }
+            }
             ClaudeOutputFormat::Json | ClaudeOutputFormat::Text => {
                 parse_claude_output(&output.stdout)
             }
@@ -1196,11 +1217,13 @@ impl<'a, U: Ui> ClaudeBackend<'a, U> {
         activity: &str,
         timeout: Option<Duration>,
         usage: &mut Attempt<'_, U>,
+        submission: Option<&mut VerifySubmission<'_>>,
     ) -> Result<ProcessOutput> {
-        self.runner.run_streaming_with_timeout(
+        self.runner.run_streaming_with_review(
             &spec.clone().policy_request(),
             activity,
             timeout,
+            submission,
             |line| {
                 usage.line(line);
                 if let Some(filter) = self.stream_filter {
@@ -1213,6 +1236,7 @@ impl<'a, U: Ui> ClaudeBackend<'a, U> {
                     }
                 }
             },
+            |_| Ok(crate::process::BackendStreamControlDisposition::Unhandled),
         )
     }
 
@@ -1312,7 +1336,7 @@ impl<'a, U: Ui> ClaudeBackend<'a, U> {
         );
         usage.before_request()?;
         let result = if self.stream_transport {
-            self.run_stage_command(&spec, &activity, None, &mut usage)
+            self.run_stage_command(&spec, &activity, None, &mut usage, None)
         } else {
             self.runner.run(&spec.policy_request(), &activity)
         };
@@ -1717,17 +1741,34 @@ fn parse_claude_output(stdout: &str) -> Result<StageResult> {
     .normalize_review())
 }
 
-fn parse_claude_stream_output(stdout: &str) -> Result<StageResult> {
+fn parse_claude_stream_output(stdout: &str, expected_session: Option<&str>) -> Result<StageResult> {
     let events = stdout
         .lines()
         .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|event| {
+            expected_session.is_none_or(|session| {
+                event["parent_tool_use_id"].is_null()
+                    && event["isReplay"] != true
+                    && event["session_id"].as_str().is_none_or(|id| id == session)
+            })
+        })
         .collect::<Vec<_>>();
     let results = events
         .iter()
         .filter(|value| value.get("type").and_then(Value::as_str) == Some("result"))
         .collect::<Vec<_>>();
 
+    let is_error = |result: &Value| {
+        result["is_error"] == true
+            || (expected_session.is_some()
+                && result["subtype"]
+                    .as_str()
+                    .is_some_and(|s| s.starts_with("error_")))
+    };
     for result in results.iter().rev() {
+        if expected_session.is_some() && is_error(result) {
+            break;
+        }
         let text = result
             .get("result")
             .and_then(Value::as_str)
@@ -1751,12 +1792,7 @@ fn parse_claude_stream_output(stdout: &str) -> Result<StageResult> {
         }
     }
 
-    if let Some(result) = results.iter().rev().find(|result| {
-        result
-            .get("is_error")
-            .and_then(Value::as_bool)
-            .unwrap_or(false)
-    }) {
+    if let Some(result) = results.iter().rev().find(|result| is_error(result)) {
         let text = result
             .get("result")
             .and_then(Value::as_str)
@@ -1805,6 +1841,10 @@ fn parse_structured_output(result: &Value) -> Result<Option<StageResult>> {
     } else {
         output
     };
+    structured_stage_result(output, result["session_id"].as_str()).map(Some)
+}
+
+fn structured_stage_result(output: &Value, session_id: Option<&str>) -> Result<StageResult> {
     let status = output
         .get("opsx_status")
         .or_else(|| output.get("ospx_status"))
@@ -1818,18 +1858,13 @@ fn parse_structured_output(result: &Value) -> Result<Option<StageResult>> {
         .unwrap_or_default()
         .to_owned();
     let review = crate::review::Report::from_value(output.get("review"))?;
-    Ok(Some(
-        StageResult {
-            text: summary,
-            session_id: result
-                .get("session_id")
-                .and_then(Value::as_str)
-                .map(str::to_owned),
-            signal,
-            review,
-        }
-        .normalize_review(),
-    ))
+    Ok(StageResult {
+        text: summary,
+        session_id: session_id.map(str::to_owned),
+        signal,
+        review,
+    }
+    .normalize_review())
 }
 
 fn unsupported_json_option(output: &ProcessOutput) -> bool {
@@ -1936,6 +1971,7 @@ pub fn stage_prompt(command: &str, subject: &str, protocol: StageProtocol) -> St
 
 #[cfg(test)]
 mod tests {
+    mod verify_submission;
     use super::*;
 
     #[cfg(unix)]
@@ -2845,7 +2881,7 @@ mod tests {
             let output = serde_json::json!({"type":"result", "session_id":"review-session", "structured_output":if encoded { Value::String(structured.to_string()) } else { structured }}).to_string();
             for result in [
                 parse_claude_output(&output),
-                parse_claude_stream_output(&output),
+                parse_claude_stream_output(&output, None),
             ] {
                 let result = result.unwrap();
                 assert_eq!(result.signal, StageSignal::Verified);
@@ -2861,7 +2897,7 @@ mod tests {
             "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"Working\"}]}}\n",
             "{\"type\":\"result\",\"subtype\":\"success\",\"session_id\":\"session-1\",\"result\":\"Done\\nOPSX_STATUS: VERIFIED\"}\n"
         );
-        let parsed = parse_claude_stream_output(stdout).unwrap();
+        let parsed = parse_claude_stream_output(stdout, None).unwrap();
         assert_eq!(parsed.signal, StageSignal::Verified);
         assert_eq!(parsed.session_id.as_deref(), Some("session-1"));
     }
@@ -2899,9 +2935,11 @@ mod tests {
         .unwrap_err();
         assert!(is_missing_terminal_result(&json_error));
 
-        let stream_error =
-            parse_claude_stream_output("{\"type\":\"assistant\",\"message\":{\"content\":[]}}\n")
-                .unwrap_err();
+        let stream_error = parse_claude_stream_output(
+            "{\"type\":\"assistant\",\"message\":{\"content\":[]}}\n",
+            None,
+        )
+        .unwrap_err();
         assert!(is_missing_terminal_result(&stream_error));
 
         let reported_error =
@@ -2917,7 +2955,7 @@ mod tests {
             "{\"type\":\"result\",\"subtype\":\"success\",\"result\":\"\",\"structured_output\":null}\n"
         );
 
-        let error = parse_claude_stream_output(stdout).unwrap_err();
+        let error = parse_claude_stream_output(stdout, None).unwrap_err();
 
         assert!(is_missing_terminal_result(&error));
         assert!(error.to_string().contains(
@@ -2932,7 +2970,7 @@ mod tests {
             "{\"type\":\"result\",\"subtype\":\"success\",\"result\":\"\",\"structured_output\":null}\n"
         );
 
-        let error = parse_claude_stream_output(stdout).unwrap_err();
+        let error = parse_claude_stream_output(stdout, None).unwrap_err();
 
         assert_eq!(
             error.to_string(),
@@ -2969,7 +3007,7 @@ mod tests {
             "{\"type\":\"system\",\"subtype\":\"init\"}\n",
             "{\"type\":\"result\",\"subtype\":\"success\",\"session_id\":\"session-3\",\"result\":\"structured response\",\"structured_output\":{\"opsx_status\":\"VERIFIED\",\"summary\":\"Checks passed\"}}\n"
         );
-        let parsed = parse_claude_stream_output(stdout).unwrap();
+        let parsed = parse_claude_stream_output(stdout, None).unwrap();
         assert_eq!(parsed.signal, StageSignal::Verified);
         assert_eq!(parsed.text, "Checks passed");
         assert_eq!(parsed.session_id.as_deref(), Some("session-3"));
@@ -2982,7 +3020,7 @@ mod tests {
             "{\"type\":\"system\",\"subtype\":\"compact_boundary\",\"compact_metadata\":{\"trigger\":\"manual\",\"pre_tokens\":24000}}\n",
             "{\"type\":\"result\",\"subtype\":\"success\",\"session_id\":\"session-4\",\"result\":\"Compacted\",\"structured_output\":null}\n"
         );
-        let parsed = parse_claude_stream_output(stdout).unwrap();
+        let parsed = parse_claude_stream_output(stdout, None).unwrap();
         assert_eq!(parsed.signal, StageSignal::Ready);
         assert_eq!(parsed.text, "Proposal complete");
         assert_eq!(parsed.session_id.as_deref(), Some("session-4"));

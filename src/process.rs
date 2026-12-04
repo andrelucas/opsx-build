@@ -360,6 +360,22 @@ impl<'a, U: Ui> ProcessRunner<'a, U> {
         spec: &CommandSpec,
         activity: &str,
         timeout: Option<Duration>,
+        on_stdout_line: F,
+        on_control: C,
+    ) -> Result<ProcessOutput>
+    where
+        F: FnMut(&str),
+        C: FnMut(&StreamControl) -> Result<BackendStreamControlDisposition>,
+    {
+        self.run_streaming_with_review(spec, activity, timeout, None, on_stdout_line, on_control)
+    }
+
+    pub(crate) fn run_streaming_with_review<F, C>(
+        &self,
+        spec: &CommandSpec,
+        activity: &str,
+        timeout: Option<Duration>,
+        mut review: Option<&mut crate::claude::VerifySubmission<'_>>,
         mut on_stdout_line: F,
         mut on_control: C,
     ) -> Result<ProcessOutput>
@@ -402,6 +418,8 @@ impl<'a, U: Ui> ProcessRunner<'a, U> {
         let mut backend_control = None;
         let mut cancel_started = None;
         let mut forced_stop = false;
+        let mut review_cleanup = None;
+        let mut stopped_after_review = false;
         let started_at = std::time::Instant::now();
         let mut child_stdin = child.stdin.take();
         let mut sent_messages = usize::from(spec.initial_stdin.is_some());
@@ -433,6 +451,24 @@ impl<'a, U: Ui> ProcessRunner<'a, U> {
                 Ok(PipeChunk::Line(PipeKind::Stdout, line)) => {
                     let trimmed = line.trim_end_matches(['\r', '\n']);
                     on_stdout_line(trimmed);
+                    if let Some(review) = review.as_deref_mut()
+                        && !cancelled
+                    {
+                        if pending_interrupt.is_some()
+                            || pending_turns.len() > 1
+                            || matches!(
+                                pending_turns.front().map(|t: &PendingTurn| &t.purpose),
+                                Some(TurnPurpose::InterruptFollowUp {
+                                    action: InterruptAction::Compact | InterruptAction::Context,
+                                    ..
+                                })
+                            )
+                        {
+                            review.clear();
+                        } else {
+                            review.observe(trimmed);
+                        }
+                    }
                     if trimmed.contains(MODEL_CONFUSION_REJECTION_MARKER) {
                         model_confusion_rejections += 1;
                         if model_confusion_rejections >= MODEL_CONFUSION_COMPACTION_THRESHOLD
@@ -449,6 +485,9 @@ impl<'a, U: Ui> ProcessRunner<'a, U> {
                                 ));
                             } else {
                                 model_confusion_compaction_attempted = true;
+                                if let Some(review) = review.as_deref_mut() {
+                                    review.clear();
+                                }
                                 pending_interrupt = Some(PendingInterrupt {
                                     request_id,
                                     action: InterruptAction::Compact,
@@ -558,9 +597,17 @@ impl<'a, U: Ui> ProcessRunner<'a, U> {
                     read_error.get_or_insert(error);
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
-                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    if (review.as_deref().and_then(|r| r.finish_at()).is_none() && !cancelled)
+                        || review_cleanup.is_some()
+                        || child.try_wait()?.is_some()
+                    {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(50));
+                }
             }
-            if !cancelled && backend_control.is_none() {
+            if !cancelled && backend_control.is_none() && review_cleanup.is_none() {
                 if spec.policy_request
                     && let Some(guard) = self.ui.operating_policy()
                     && let Err(error) = guard.poll()
@@ -599,6 +646,11 @@ impl<'a, U: Ui> ProcessRunner<'a, U> {
                     continue;
                 }
                 let control = self.ui.poll_stream();
+                if control != StreamControl::None
+                    && let Some(review) = review.as_deref_mut()
+                {
+                    review.clear();
+                }
                 match control {
                     StreamControl::None => {}
                     StreamControl::Interrupt => {
@@ -700,6 +752,26 @@ impl<'a, U: Ui> ProcessRunner<'a, U> {
             if child_stdin.is_some() && sent_messages > 0 && completed_messages >= sent_messages {
                 child_stdin.take();
             }
+            if !cancelled
+                && backend_control.is_none()
+                && pending_interrupt.is_none()
+                && review_cleanup.is_none()
+                && review
+                    .as_deref()
+                    .and_then(|r| r.finish_at())
+                    .is_some_and(|at| at <= std::time::Instant::now())
+            {
+                // The review was delivered. Reap the owned process group if a monitor
+                // keeps the print session open, then drain any final protocol output.
+                child_stdin.take();
+                stopped_after_review = child.try_wait()?.is_none();
+                kill_stream_process(&mut child)
+                    .context("closing the acknowledged Claude Verify session")?;
+                review_cleanup = Some(std::time::Instant::now());
+            }
+            if review_cleanup.is_some_and(|at| at.elapsed() >= Duration::from_secs(2)) {
+                break;
+            }
             if !forced_stop
                 && cancel_started.is_some_and(|started| started.elapsed() >= Duration::from_secs(2))
             {
@@ -721,17 +793,23 @@ impl<'a, U: Ui> ProcessRunner<'a, U> {
             status.context("reaping stopped policy request")?;
             return Err(error);
         }
-        let succeeded = backend_control.is_some()
-            || (status.as_ref().is_ok_and(|status| status.success())
-                && read_error.is_none()
-                && !cancelled);
+        let transport_success = status.as_ref().is_ok_and(|status| {
+            #[cfg(unix)]
+            let killed =
+                std::os::unix::process::ExitStatusExt::signal(status) == Some(libc::SIGKILL);
+            #[cfg(not(unix))]
+            let killed = status.code() == Some(1);
+            status.success() || (stopped_after_review && killed)
+        });
+        let succeeded =
+            backend_control.is_some() || (transport_success && read_error.is_none() && !cancelled);
         self.ui.finish_stream(succeeded, activity);
         let status = status.with_context(|| format!("failed waiting for `{}`", spec.program))?;
         if let Some(error) = read_error {
             bail!("failed reading streamed subprocess output: {error}");
         }
         let output = ProcessOutput {
-            success: status.success(),
+            success: transport_success,
             code: status.code(),
             stdout: captured_stdout,
             stderr: captured_stderr,
