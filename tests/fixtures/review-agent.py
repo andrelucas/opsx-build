@@ -25,6 +25,9 @@ with (root / "calls").open("a") as out:
 count = len((root / "calls").read_text().splitlines())
 (root / f"args-{count}").write_text("\n".join(sys.argv) + "\n" + prompt)
 mode = os.environ["CONTRACT_TEST_MODE"]
+versioned_buckets = mode == "review-versioned-buckets"
+if versioned_buckets:
+    mode = "review-partial"
 convergence = mode in ("review-stall", "review-productive")
 status = "READY"
 summary = "Apply checked the required outcome; remaining claims need independent review"
@@ -54,13 +57,24 @@ elif count in (2, 4) or (mode in ("review-partial", "review-no-report") and coun
     if mode == "review-continue":
         report["areas"].append({"id": "completed-audit", "sources": ["contract.md#REQ-01"],
                                 "paths": ["candidate.txt"], "status": "reviewed", "limitations": ""})
+    if versioned_buckets:
+        # Ludwig retained the same unfinished implementation review while the
+        # verifier repeatedly elaborated the already-open test coverage finding.
+        area = report["areas"][0]
+        area.update(id="mpu-copy-implementation", paths=["src/components/namespace/", "src/components/handler/s3/"],
+                    limitations="Relied on the passing oracle and native subtests. No line-by-line code review and no language-server request.")
+        for name in ("gate-and-http-oracle", "native-builder-subtests"):
+            report["areas"].append(dict(area, id=name, status="reviewed", limitations=""))
+        if count % 3 == 0:
+            report["areas"].reverse()
+        finding["evidence"] = f"Review {count}: native tests still lack both source replacement orders."
     status = "RETRY" if count == 2 and not partial else "VERIFIED"
     if mode == "review-continue" and count <= 4:
         status = "RETRY"
     if mode == "review-blocked":
         status = "BLOCKED"
         report["areas"][0]["status"] = "partial"
-    if mode == "review-stall":
+    if mode == "review-stall" or versioned_buckets:
         status = "RETRY"
     if mode == "review-productive" and count >= 4:
         finding["id"] = f"F{count // 2 - 1:04d}"

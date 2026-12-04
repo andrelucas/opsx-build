@@ -1,5 +1,9 @@
 //! Candidate evidence across Apply, Repair and independent Verify rounds.
-use std::{collections::BTreeMap, fs, path::Path};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    path::Path,
+};
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -56,7 +60,7 @@ pub enum FindingOrigin {
     Uncertain,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EvidenceKind {
     Reproduced,
@@ -91,6 +95,39 @@ pub enum AreaStatus {
 }
 
 impl Report {
+    fn repeats_partial_review(&self, prior: &Self) -> bool {
+        // Compare what remains to review. Restating the evidence for an existing
+        // finding does not examine another source, path or review area.
+        fn same_members(a: &[String], b: &[String]) -> bool {
+            a.iter().collect::<BTreeSet<_>>() == b.iter().collect()
+        }
+        self.areas.iter().any(|a| a.status != AreaStatus::Reviewed)
+            && self.areas.len() == prior.areas.len()
+            && self.areas.iter().all(|a| {
+                !a.id.trim().is_empty()
+                    && !a.sources.is_empty()
+                    && prior.areas.iter().any(|p| {
+                        a.id == p.id
+                            && a.status == p.status
+                            && same_members(&a.sources, &p.sources)
+                            && same_members(&a.paths, &p.paths)
+                            && (a.status == AreaStatus::Reviewed
+                                || a.limitations.trim() == p.limitations.trim())
+                    })
+            })
+            && self.findings.len() == prior.findings.len()
+            && self.findings.iter().all(|f| {
+                prior.findings.iter().any(|p| {
+                    f.id == p.id
+                        && f.status == p.status
+                        && f.kind == p.kind
+                        && f.evidence_kind == p.evidence_kind
+                        && same_members(&f.sources, &p.sources)
+                        && same_members(&f.scope, &p.scope)
+                })
+            })
+    }
+
     pub(crate) fn unfinished_work(&self) -> String {
         if self.areas.is_empty() {
             return "No review areas were recorded; establish actual review coverage.".into();
@@ -188,6 +225,8 @@ pub(crate) struct Progress {
     pub closed: Vec<String>,
     pub reopened: Vec<String>,
     pub same_input_snapshots: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repeats_partial_round: Option<String>,
     #[serde(default)]
     pub summary: String,
     #[serde(default)]
@@ -395,6 +434,20 @@ impl History {
                 .collect::<Option<Vec<_>>>()?;
             Some(pairs.into_iter().all(|same| same))
         });
+        let repeats_partial_round = previous
+            .filter(|prior| {
+                round.verdict == "Incomplete"
+                    && prior.verdict == "Incomplete"
+                    && prior.change == round.change
+                    && !round.inputs.is_empty()
+                    && same_input_snapshots == Some(true)
+                    && prior
+                        .report
+                        .as_ref()
+                        .zip(round.report.as_ref())
+                        .is_some_and(|(prior, current)| current.repeats_partial_review(prior))
+            })
+            .map(|prior| prior.id.clone());
         Some(Progress {
             structured: round.report.is_some(),
             id: round.id.clone(),
@@ -416,6 +469,7 @@ impl History {
                 .collect(),
             reopened: round.reopened.clone(),
             same_input_snapshots,
+            repeats_partial_round,
             summary: round.summary.clone(),
             unfinished_areas: self
                 .areas

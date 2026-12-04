@@ -15,7 +15,7 @@ output/provider retry, remediation and capacity-recovery limits still apply.
 
 | Limit | Default | Meaning |
 | --- | --- | --- |
-| `max_no_progress_reviews` | 2 | Consecutive repair/review transitions with retained findings and no independently closed finding, after an initial structured review baseline. Also bounds consecutive transitions with unassessable review evidence, under a separate stop reason. |
+| `max_no_progress_reviews` | 2 | Bounds three separate counts after a baseline review. These cover repair/review transitions without an independent closure, transitions with unassessable evidence, and fresh Verify sessions repeating the same partial review. |
 | `max_recurring_finding_reviews` | 2 | Reopening rounds for the same independently closed finding within a change. Other closures cannot disguise repeated regression of that finding. |
 | `max_requests_per_stage` | 12 | Runner-dispatched backend requests for a stage/change, including continuations, compatibility retries and billable compaction/naming operations. |
 | `max_replans_without_verified_progress` | 2 | Capacity-recovery attempts without an intervening independent Verify/acceptance milestone. Checked before restoring a candidate's baseline. |
@@ -42,6 +42,24 @@ other stages retain their original deadlines. Verify uses one same-session
 continuation, then retains its partial review and starts a fresh verifier with
 the exact outstanding areas and prior evidence. Neither partial coverage nor
 known blockers alone authorize Repair before review is complete.
+
+If successive verifier sessions on identical, fingerprinted inputs keep reporting
+the same unfinished coverage, the runner stops at Verify with
+`stalled_incomplete_review`. The default allows a baseline and two repeats,
+normally six Verify requests including the same-session continuations. The
+comparison uses each reported area's ID, status, sources and paths, the
+limitations on unfinished areas, and each finding's ID, status, kind, evidence
+kind, sources and scope. Reordering a list or rewording the evidence for an
+existing finding leaves the count intact. A changed limitation, new coverage,
+or changed finding scope starts a fresh comparison. Missing structured coverage
+or unknown candidate fingerprints break the streak.
+
+A plain resume at the same limit makes no further model call. If an open
+finding is actionable, the maintainer can use `--resume --direction 'Repair
+F0001 …'` to enter Repair with the saved evidence. Independent Verify still
+has to close the finding and finish the outstanding areas. To give Verify
+another bounded attempt instead, raise `max_no_progress_reviews` in an
+explicit `--resume --operating-policy PATH` override.
 
 Incomplete review handoffs do not consume repair cycles or count as unsuccessful
 repair/review transitions. Independent closures recorded during partial review

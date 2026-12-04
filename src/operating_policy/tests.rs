@@ -477,6 +477,7 @@ fn review(number: u32, closed: &[&str], reopened: &[&str]) -> Progress {
         closed: closed.iter().map(|id| (*id).into()).collect(),
         reopened: reopened.iter().map(|id| (*id).into()).collect(),
         same_input_snapshots: Some(true),
+        repeats_partial_round: None,
         summary: "Independent review evidence".into(),
         unfinished_areas: Vec::new(),
     }

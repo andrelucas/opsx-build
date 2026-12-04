@@ -148,6 +148,8 @@ struct Ledger {
     #[serde(default)]
     incomplete_review: Option<Progress>,
     #[serde(default)]
+    repeated_partial_reviews: u32,
+    #[serde(default)]
     unfinished_stage: Option<String>,
     #[serde(default)]
     summary_timing: crate::run_summary::Timing,
@@ -208,6 +210,7 @@ impl Run {
                 last_verified: None,
                 reviews: Vec::new(),
                 incomplete_review: None,
+                repeated_partial_reviews: 0,
                 unfinished_stage: None,
                 summary_timing: crate::run_summary::Timing::start(),
                 no_progress: 0,
@@ -302,6 +305,7 @@ impl Guard {
             ledger.recurrences.clear();
             ledger.replans_without_progress = 0;
             ledger.incomplete_review = None;
+            ledger.repeated_partial_reviews = 0;
             ledger.unfinished_stage = None;
         }
         self.save()
@@ -340,6 +344,7 @@ impl Guard {
             {
                 ledger.unfinished_stage = None;
                 ledger.incomplete_review = None;
+                ledger.repeated_partial_reviews = 0;
             }
             ledger.change = change.map(str::to_owned);
             ledger.next_stage = next_stage.to_owned();
@@ -576,18 +581,25 @@ impl Guard {
     pub(crate) fn incomplete_review(&self, mut progress: Progress) -> Result<()> {
         self.corpus_review(&progress);
         let mut ledger = self.ledger.lock().unwrap();
+        let mut repeat = false;
         if let Some(previous) = &ledger.incomplete_review
             && previous.change == progress.change
         {
             if previous.id == progress.id {
                 return Ok(());
             }
+            repeat = progress.repeats_partial_round.as_ref() == Some(&previous.id);
             for id in &previous.closed {
                 if !progress.closed.contains(id) {
                     progress.closed.push(id.clone());
                 }
             }
         }
+        ledger.repeated_partial_reviews = if repeat {
+            ledger.repeated_partial_reviews.saturating_add(1)
+        } else {
+            0
+        };
         for id in &progress.reopened {
             *ledger.recurrences.entry(id.clone()).or_default() += 1;
         }
@@ -602,6 +614,7 @@ impl Guard {
         if ledger.reviews.iter().any(|old| old.id == progress.id) {
             return Ok(());
         }
+        ledger.repeated_partial_reviews = 0;
         if let Some(pending) = ledger.incomplete_review.take()
             && pending.change == progress.change
         {
@@ -971,6 +984,11 @@ impl Guard {
                 "active_time_limit",
                 "the run reached its selected cumulative active-time limit",
             ))
+        } else if ledger.repeated_partial_reviews >= ledger.policy.max_no_progress_reviews {
+            Some((
+                "stalled_incomplete_review",
+                "successive verifier sessions returned the same unfinished review coverage and finding scope on unchanged candidate inputs",
+            ))
         } else if ledger.no_progress >= ledger.policy.max_no_progress_reviews {
             Some((
                 "no_verified_progress",
@@ -1022,6 +1040,12 @@ impl Guard {
             .map(|review| review.open.clone())
             .unwrap_or_default();
         let action = match kind {
+            "stalled_incomplete_review" if !open.is_empty() => {
+                "Inspect the retained partial areas and open findings. To send an actionable finding to Repair, use --resume --direction with the finding ID and required correction. Independent Verify must still finish the outstanding coverage after Repair. To continue at Verify, explicitly raise max_no_progress_reviews with --resume --operating-policy PATH."
+            }
+            "stalled_incomplete_review" => {
+                "Inspect the retained partial areas and what remains to examine. To continue at Verify after addressing the review obstacle, explicitly raise max_no_progress_reviews with --resume --operating-policy PATH."
+            }
             "preflight_timeout" => {
                 "Inspect the preflight session for the unfinished input check. Retry the bounded review once the input or runtime issue is resolved."
             }
@@ -1055,6 +1079,7 @@ impl Guard {
             "reported_known_cost_subtotal_usd": known_cost,
             "cost_unknown_attempts": unknown_cost, "requests": ledger.requests,
             "trend": {"no_progress_reviews": ledger.no_progress, "unassessable_review_transitions": ledger.unassessable,
+                "repeated_partial_reviews": ledger.repeated_partial_reviews,
                 "reopened_finding_rounds": ledger.recurrences,
                 "replans_without_verified_progress": ledger.replans_without_progress, "stage_requests": ledger.stage_requests},
             "unresolved_requests": ledger.unresolved, "recommended_next_action": action,
@@ -1110,10 +1135,12 @@ impl Guard {
             .unwrap_or_default();
         let unfinished = ledger.unfinished_stage.as_deref().unwrap_or_default();
         let trend = format!(
-            "No-progress rounds: {}/{}; unassessable review transitions: {}/{}; stage requests: {}/{}; replans without independent progress: {}/{}.",
+            "No-progress rounds: {}/{}; unassessable review transitions: {}/{}; repeated partial reviews: {}/{}; stage requests: {}/{}; replans without independent progress: {}/{}.",
             ledger.no_progress,
             ledger.policy.max_no_progress_reviews,
             ledger.unassessable,
+            ledger.policy.max_no_progress_reviews,
+            ledger.repeated_partial_reviews,
             ledger.policy.max_no_progress_reviews,
             ledger.stage_requests,
             ledger.policy.max_requests_per_stage,

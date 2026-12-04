@@ -821,6 +821,10 @@ fixed worker-stage deadline. Verify first continues the same session once (shari
 that turn with omitted-result recovery), then saves the partial review and opens
 a fresh verifier with retained findings, completed coverage, outstanding areas
 and check guidance. No repair cycle is consumed until a complete `RETRY`.
+By default, two consecutive fresh sessions repeating the baseline partial
+review on unchanged inputs stop at Verify. The stop report names the open
+findings and unfinished areas. A maintainer can direct an actionable finding
+to Repair with `--resume --direction`. See the [operating policy](docs/operating-policy.md).
 Each dispatch is recorded as `incomplete` in usage and consumes the existing
 cumulative stage allowance (default 12 requests). Exhaustion stops with the
 remaining work, evidence paths and required intervention; plain `--resume` cannot

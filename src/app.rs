@@ -3312,7 +3312,7 @@ impl<U: Ui> App<U> {
                     guard.incomplete_review(progress)?;
                 }
                 self.ui.warn(
-                    "Verification is unfinished; continuing in a fresh session with retained findings and coverage under the remaining stage request allowance",
+                    "Verification is unfinished. Saved the findings and coverage for the next verifier.",
                 );
                 Ok(())
             }

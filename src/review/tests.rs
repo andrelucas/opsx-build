@@ -56,6 +56,79 @@ fn result(findings: Vec<Finding>, signal: StageSignal) -> StageResult {
 }
 
 #[test]
+fn partial_reviews_credit_new_coverage_findings_and_narrower_limitations() {
+    let mut prior = result(
+        vec![finding("F0001", FindingStatus::Open)],
+        StageSignal::Incomplete,
+    )
+    .review
+    .unwrap();
+    prior.areas[0].status = AreaStatus::Partial;
+    prior.areas[0].paths.push("handler.go".into());
+    let mut next = prior.clone();
+    next.findings[0].evidence = "Observed the same missing case again".into();
+    next.areas[0].paths.reverse();
+    assert!(next.repeats_partial_review(&prior));
+
+    next.areas[0].limitations = "Namespace examined. Only the handler remains.".into();
+    assert!(!next.repeats_partial_review(&prior));
+    let mut next = prior.clone();
+    next.areas.push(Area {
+        id: "http-oracle".into(),
+        status: AreaStatus::Reviewed,
+        ..prior.areas[0].clone()
+    });
+    assert!(!next.repeats_partial_review(&prior));
+    let mut next = prior.clone();
+    next.findings[0].scope.push("multipart recovery".into());
+    assert!(!next.repeats_partial_review(&prior));
+    let mut next = prior.clone();
+    next.findings[0].status = FindingStatus::Closed;
+    assert!(!next.repeats_partial_review(&prior));
+}
+
+#[test]
+fn a_partial_review_repeat_needs_known_unchanged_inputs_and_structured_coverage() {
+    let repo = Repo::new();
+    let mut history = History::default();
+    let mut partial = result(vec![], StageSignal::Incomplete);
+    partial.review.as_mut().unwrap().areas[0].status = AreaStatus::Partial;
+    for (hash, structured, repeats) in [
+        (Some("before"), true, false),
+        (Some("before"), true, true),
+        (Some("after"), true, false),
+        (None, true, false),
+        (None, true, false),
+        (Some("after"), false, false),
+        (Some("after"), true, false),
+        (Some("after"), true, true),
+    ] {
+        let mut result = partial.clone();
+        if !structured {
+            result.review = None;
+        }
+        let inputs = vec![RepositoryEvidence {
+            root: repo.0.clone(),
+            files: hash.map(|h| BTreeMap::from([("handler.go".into(), (h.into(), false))])),
+        }];
+        history
+            .record(
+                &repo.0,
+                "slice",
+                "fixture",
+                &result,
+                inputs,
+                &RecordingUi::default(),
+            )
+            .unwrap();
+        assert_eq!(
+            history.progress().unwrap().repeats_partial_round.is_some(),
+            repeats
+        );
+    }
+}
+
+#[test]
 fn repair_claims_do_not_close_findings_and_later_evidence_can_reopen_them() {
     let repo = Repo::new();
     let ui = RecordingUi::default();

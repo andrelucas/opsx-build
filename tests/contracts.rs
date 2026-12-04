@@ -1065,6 +1065,47 @@ fn incomplete_review_continues_automatically_with_retained_findings_and_coverage
 }
 
 #[test]
+fn versioned_buckets_stalled_verify_stops_before_request_seven_and_allows_directed_repair() {
+    let f = Fixture::new();
+    f.review_workflow(false);
+    let mode = "review-versioned-buckets";
+    let stopped = f.run(mode, true);
+    assert!(!stopped.status.success());
+    let state = f.state();
+    let directory = PathBuf::from(state["operating"]["directory"].as_str().unwrap());
+    let report: serde_json::Value =
+        serde_json::from_slice(&fs::read(directory.join("stop.json")).unwrap()).unwrap();
+    assert_eq!(report["trigger"], "stalled_incomplete_review");
+    assert_eq!(report["trend"]["stage_requests"], 6);
+    assert_eq!(report["trend"]["repeated_partial_reviews"], 2);
+    assert_eq!(report["trend"]["no_progress_reviews"], 0);
+    assert_eq!(report["remaining_findings"], serde_json::json!(["F0001"]));
+    assert_eq!(
+        report["incomplete_review"]["unfinished_areas"][0]["id"],
+        "mpu-copy-implementation"
+    );
+    assert_eq!(state["stage"], "verify");
+    assert_eq!(state["verify_retries"], 0);
+    assert_eq!(state["review"]["rounds"].as_array().unwrap().len(), 3);
+    assert!(!f.run(mode, true).status.success());
+    assert_eq!(f.calls(), 7); // Apply plus six Verify requests, across both launches.
+
+    // This fixture deliberately blocks the next worker. Inspect what Repair received.
+    let directed = f.run_with(
+        "review-complete",
+        true,
+        &["--direction=Repair F0001's missing native schedules"],
+    );
+    assert!(String::from_utf8_lossy(&directed.stderr).contains("BLOCKED during repair"));
+    assert_eq!(f.calls(), 8);
+    let prompt = fs::read_to_string(f.root.join("args-8")).unwrap();
+    assert!(prompt.contains("Repair F0001's missing native schedules"));
+    assert!(prompt.contains("mpu-copy-implementation"));
+    assert_eq!(f.state()["review"]["findings"]["F0001"]["status"], "open");
+    assert!(!f.root.join("repo/.git/gate-runs").exists());
+}
+
+#[test]
 fn incomplete_review_exhaustion_is_actionable_and_plain_resume_cannot_reset_it() {
     let f = Fixture::new();
     f.review_workflow(false);
