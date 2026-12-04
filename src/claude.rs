@@ -797,7 +797,10 @@ fn validate_connection_tool_round_trip(values: &[Value]) -> Result<()> {
     Ok(())
 }
 
-fn with_launcher_environment(spec: CommandSpec, launcher: &ClaudeLauncher) -> CommandSpec {
+pub(crate) fn with_launcher_environment(
+    spec: CommandSpec,
+    launcher: &ClaudeLauncher,
+) -> CommandSpec {
     let spec = launcher
         .unset_environment
         .iter()

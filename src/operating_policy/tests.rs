@@ -992,3 +992,89 @@ fn corpus_capture_preserves_watchdog_check_extension_and_its_expiry() {
         );
     }
 }
+
+fn classifier_fixture(
+    fixture: &Fixture,
+    mode: crate::cli::TimeoutClassifier,
+    action: &str,
+    citation: usize,
+) -> (RecordingUi, std::sync::Arc<Guard>) {
+    let response = fixture.root.join("classifier-result.json");
+    let verdict = serde_json::json!({"action":action,"why":"Observed a sample","next":"Collect the next sample","evidence":[citation]});
+    fs::write(
+        &response,
+        serde_json::json!({"type":"result","is_error":false,"result":verdict.to_string()})
+            .to_string(),
+    )
+    .unwrap();
+    let mut launcher =
+        crate::claude::ClaudeLauncher::parse("sh", None, None, None, None, None).unwrap();
+    launcher.prefix_args = vec![
+        "-c".into(),
+        "cat \"$0\"".into(),
+        response.display().to_string(),
+    ];
+    let mut guard = fixture.run.open(None).unwrap();
+    guard
+        .configure_timeout_classifier(mode, Some(&crate::app::AgentLauncher::Claude(launcher)))
+        .unwrap();
+    let guard = std::sync::Arc::new(guard);
+    let ui = RecordingUi::default();
+    ui.set_operating_policy(guard.clone()).unwrap();
+    let usage = request(&fixture.root, "quiet measurement");
+    guard.before_request(&usage).unwrap();
+    age_request(&guard, 3595);
+    guard.observe_agent(
+        &usage,
+        "tool_result",
+        serde_json::json!({"call_id":"sample","exit_code":0,"output":"1/2"}),
+    );
+    age_request(&guard, 3601);
+    (ui, guard)
+}
+
+#[test]
+fn timeout_classifier_grants_only_one_interval_and_keeps_hard_limits() {
+    let fixture = Fixture::new(Policy::default());
+    let (ui, guard) = classifier_fixture(&fixture, crate::cli::TimeoutClassifier::On, "EXTEND", 0);
+    guard.poll_with_ui(&ui).unwrap();
+    assert_eq!(fixture.ledger().stage_requests, 2);
+    assert!(guard.remaining_request_time().as_secs() >= 899);
+    age_request(&guard, 4200);
+    guard.poll_with_ui(&ui).unwrap();
+    assert_eq!(fixture.ledger().stage_requests, 2);
+    // Hard cumulative limit takes precedence even in the middle of an extension.
+    guard.ledger.lock().unwrap().policy.max_active_seconds = Some(1);
+    std::thread::sleep(Duration::from_millis(
+        1001u64.saturating_sub(guard.elapsed_ms()),
+    ));
+    assert!(is_stop(&guard.poll_with_ui(&ui).unwrap_err()));
+    assert_eq!(fixture.report()["trigger"], "active_time_limit");
+    guard.ledger.lock().unwrap().policy.max_active_seconds = None;
+    age_request(&guard, 4502);
+    let stop = guard.poll_with_ui(&ui).unwrap_err();
+    assert!(stop.to_string().contains("one extension has elapsed"));
+    assert_eq!(fixture.ledger().stage_requests, 2);
+}
+
+#[test]
+fn timeout_classifier_preserves_stops_and_request_budget() {
+    use crate::cli::TimeoutClassifier::{Off, On};
+    for (mode, action, citation, slots, spent) in [
+        (On, "STOP", 0, 12, 2),
+        (On, "INSUFFICIENT", 0, 12, 2),
+        (On, "EXTEND", 99, 12, 2),
+        (On, "VERIFIED", 0, 12, 2),
+        (On, "EXTEND", 0, 1, 1),
+        (Off, "EXTEND", 0, 12, 1),
+    ] {
+        let fixture = Fixture::new(Policy {
+            max_requests_per_stage: slots,
+            ..Policy::default()
+        });
+        let (ui, guard) = classifier_fixture(&fixture, mode, action, citation);
+        assert!(is_stop(&guard.poll_with_ui(&ui).unwrap_err()));
+        assert_eq!(fixture.report()["trigger"], "request_timeout");
+        assert_eq!(fixture.ledger().stage_requests, spent);
+    }
+}

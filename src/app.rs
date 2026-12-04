@@ -1591,7 +1591,9 @@ impl<U: Ui> App<U> {
         } else {
             None
         };
-        let guard = Arc::new(state.operating.as_ref().unwrap().open(revision)?);
+        let mut guard = state.operating.as_ref().unwrap().open(revision)?;
+        guard.configure_timeout_classifier(self.cli.timeout_classifier, frontier_launcher)?;
+        let guard = Arc::new(guard);
         self.ui.set_operating_policy(guard.clone())?;
         state.checks.ensure(repo, &self.ui)?;
         if let Some(contracts) = &mut state.contracts

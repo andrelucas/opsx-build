@@ -2458,8 +2458,12 @@ continue within the existing allowances. New real defects stay blocking.
 
 Reports, selected limits, request outcomes and cumulative history live under
 `.git/opsx-build/policy/<run>/`. A policy stop preserves the next stage, candidate
-work, findings, protected inputs and recovery baselines. It does not initiate
-rollback, subdivision, a model upgrade or another diagnostic model call. The
+work, findings, protected inputs and recovery baselines. At a model-request
+timeout the default `--timeout-classifier report-only` consults the configured
+Claude frontier and includes its recommendation in the stop report. To let it
+grant one bounded extension per request on an unattended campaign, use
+`opsx-build --timeout-classifier on execute` or
+`opsx-build --resume --timeout-classifier on`. Select `off` to skip the call. The
 final acceptance commands, ordering and per-command timeouts stay pinned;
 interrupted acceptance remains incomplete.
 

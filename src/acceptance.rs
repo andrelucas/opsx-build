@@ -303,7 +303,7 @@ fn run_check<U: Ui>(
     let execution = (|| {
         loop {
             if let Some(guard) = ui.operating_policy()
-                && let Err(error) = guard.poll()
+                && let Err(error) = guard.poll_with_ui(ui)
             {
                 result.outcome = "operating-policy stop; incomplete".into();
                 return Err(error);

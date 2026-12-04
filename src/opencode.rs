@@ -536,7 +536,7 @@ impl<'a, U: Ui> OpenCodeBackend<'a, U> {
         let mut tools = BTreeMap::new();
         loop {
             if let Some(guard) = self.ui.operating_policy() {
-                guard.poll()?;
+                guard.poll_with_ui(self.ui)?;
             }
             if timeout.is_some_and(|limit| started.elapsed() >= limit) {
                 return Err(WorkerEscalationRequested::new(
@@ -875,7 +875,7 @@ impl<U: Ui> AgentBackend for OpenCodeBackend<'_, U> {
                     let mut pending_controls = Vec::new();
                     while Instant::now() < retry_at {
                         if let Some(guard) = self.ui.operating_policy() {
-                            guard.poll()?;
+                            guard.poll_with_ui(self.ui)?;
                         }
                         if deadline.is_some_and(|d| Instant::now() >= d) {
                             return Err(error.context(

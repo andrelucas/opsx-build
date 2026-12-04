@@ -299,6 +299,9 @@ pub fn configure<U: Ui>(cli: &Cli, ui: &U) -> Result<()> {
         let agreed = merge_settings(&inputs.defaults, &proposal.arguments)?;
         let resolved = resolve_configured_settings(&agreed, &inputs.config_selection, &base)?;
         if automatic {
+            if resolved.timeout_classifier != cli.timeout_classifier {
+                bail!("autoconfigure cannot change the selected timeout classifier mode");
+            }
             // Model/transport policy comes from normal precedence, never agent inference.
             for (role, before, after) in [
                 (

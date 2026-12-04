@@ -349,6 +349,33 @@ fn latest_records(directory: &Path, change: &str) -> Result<Vec<Record>> {
     Ok(records.into_values().collect())
 }
 
+/// Receipt facts visible at the request cutoff, including stages without progress extensions.
+pub(crate) fn timeout_receipts(
+    directory: &Path,
+    change: &str,
+    stage: &str,
+    dispatched: u64,
+) -> Vec<serde_json::Value> {
+    let Ok(records) = read_records(directory) else {
+        return Vec::new();
+    };
+    let now = u128::from(crate::run_summary::now_ms());
+    let mut receipts = records.filter_map(Result::ok).filter(|record|
+        record.change == change && record.stage == stage && record.reused_from.is_none()
+            && (u128::from(dispatched)..=now).contains(&record.started_at_unix_ms)
+    ).map(|record| (record.sequence, serde_json::json!({
+        "kind":"check_receipt", "outcome":record.outcome, "exit_code":record.exit_code,
+        "started_seconds_ago":(now-record.started_at_unix_ms)/1000, "elapsed_ms":record.elapsed_ms,
+        "timeout_seconds":record.spec.timeout_seconds
+    }))).collect::<Vec<_>>();
+    receipts.sort_unstable_by_key(|(sequence, _)| std::cmp::Reverse(*sequence));
+    receipts
+        .into_iter()
+        .take(8)
+        .map(|(_, receipt)| receipt)
+        .collect()
+}
+
 pub(crate) struct ProgressEvidence {
     pub receipt: PathBuf,
     pub outcome: String,

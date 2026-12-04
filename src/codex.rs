@@ -516,7 +516,7 @@ impl<'a, U: Ui> CodexBackend<'a, U> {
             guard.as_ref().map(|guard| guard.remaining_request_time()),
         );
         if let Some(guard) = &guard
-            && let Err(error) = guard.poll()
+            && let Err(error) = guard.poll_with_ui(self.ui)
         {
             guard.cancellation_unconfirmed(format!("Codex compaction of {session} did not finish within policy; confirm owned-server cleanup"));
             usage.finish("policy_stop_incomplete");
@@ -573,7 +573,7 @@ impl<'a, U: Ui> CodexBackend<'a, U> {
             guard.as_ref().map(|guard| guard.remaining_request_time()),
         );
         if let Some(guard) = &guard
-            && let Err(error) = guard.poll()
+            && let Err(error) = guard.poll_with_ui(self.ui)
         {
             guard.cancellation_unconfirmed(format!("Codex did not confirm a turn identity within policy for {session_id}; confirm owned-server cleanup"));
             return Err(error);
@@ -589,7 +589,7 @@ impl<'a, U: Ui> CodexBackend<'a, U> {
         self.ui.start_stream(activity);
         loop {
             if let Some(guard) = self.ui.operating_policy()
-                && let Err(error) = guard.poll()
+                && let Err(error) = guard.poll_with_ui(self.ui)
             {
                 if let Err(cleanup) = client.interrupt_turn(session_id.as_str(), &turn_id) {
                     guard.cancellation_unconfirmed(cleanup.to_string());

@@ -160,6 +160,18 @@ If you ran `bootstrap` separately and it completed, start delivery with
 options to both commands if they are absent from `opsx-build.md`. To continue
 an interrupted run, use `opsx-build lima run -- --resume`.
 
+With a Claude frontier, the request watchdog reports a timeout recommendation
+by default. To let it extend productive requests unattended, enable the timeout
+classifier for the invocation or save the choice during autoconfigure.
+
+```sh
+opsx-build lima run -- --timeout-classifier on execute
+opsx-build lima run -- --resume --timeout-classifier on
+```
+
+To make this the campaign default, pass `--timeout-classifier on` with your
+usual `autoconfigure` invocation. [Timeout classifier modes and limits](../docs/operating-policy.md#timeout-classifier)
+
 From the host campaign directory, open a terminal in the guest checkout with
 `opsx-build lima shell`. You can use it while a campaign is running in another
 terminal. Type `exit` to close the shell.

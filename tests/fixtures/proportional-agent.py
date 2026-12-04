@@ -17,6 +17,20 @@ if any(arg.startswith("/rename ") for arg in sys.argv):
     raise SystemExit
 
 root = Path(os.environ["PROPORTIONAL_ROOT"])
+if "--no-session-persistence" in sys.argv and "--system-prompt" in sys.argv:
+    assert sys.argv[sys.argv.index("--tools") + 1] == ""
+    assert "--safe-mode" in sys.argv and "--strict-mcp-config" in sys.argv
+    assert json.loads(sys.argv[sys.argv.index("--mcp-config") + 1]) == {"mcpServers": {}}
+    assert sys.argv[sys.argv.index("--max-turns") + 1] == "1"
+    packet = json.loads(sys.argv[-1])
+    with (root / "classifications.jsonl").open("a") as log:
+        log.write(json.dumps(packet) + "\n")
+    decision = {"action": "INSUFFICIENT", "evidence": [], "why": "No independent progress.", "next": "Inspect the original check"}
+    if os.environ.get("PROPORTIONAL_MODE") == "progress-classifier":
+        assert packet["stage"] == "Apply" and packet["observations"]
+        decision.update(action="EXTEND", evidence=[0], why="The measurement returned a sample.", next="Collect the final measurement")
+    print(json.dumps({"type": "result", "is_error": False, "total_cost_usd": 0.02, "result": json.dumps(decision)}))
+    raise SystemExit
 prompt = sys.stdin.readline() if "stream-json" in sys.argv else "\n".join(sys.argv)
 if "CONTRACT PREFLIGHT — READ ONLY, REPORT ONLY" in prompt:
     with (root / "preflights.jsonl").open("a") as out:
@@ -110,7 +124,11 @@ elif stage in ("apply", "repair"):
     Path("program.py").write_text(f"print({message!r})\n")
     Path("DELIVERY.md").write_text(f"Delivered message: {message}\n")
     if stage == "apply" and mode.startswith("progress-"):
-        if mode == "progress-stalled":
+        if mode == "progress-classifier":
+            print(json.dumps({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "sample", "name": "Bash", "input": {"command": "measure --fixture-sensitive-argument"}}]}}), flush=True)
+            print(json.dumps({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "sample", "content": "fixture-sensitive-output"}]}}), flush=True)
+            time.sleep(4.2)
+        elif mode == "progress-stalled":
             time.sleep(10)
         elif mode == "progress-coding":
             time.sleep(3)

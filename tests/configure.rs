@@ -599,13 +599,18 @@ fn autoconfigure_uses_effective_model_and_saves_contract_defaults_without_intera
     fixture.init_git();
     let result = fixture.run(
         "accept",
-        &["autoconfigure", "--worker-model=explicit-model"],
+        &[
+            "autoconfigure",
+            "--worker-model=explicit-model",
+            "--timeout-classifier=on",
+        ],
     );
     assert!(
         result.status.success(),
         "{}",
         String::from_utf8_lossy(&result.stderr)
     );
+    assert!(fixture.markdown().contains("--timeout-classifier=on"));
     let launcher = fs::read_to_string(fixture.root.join("launcher.txt")).unwrap();
     assert!(launcher.contains("--print\n"));
     assert!(launcher.contains("--model\nexplicit-model\n"));

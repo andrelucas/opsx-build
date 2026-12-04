@@ -16,6 +16,9 @@ use crate::{
 
 #[cfg(test)]
 mod tests;
+mod timeout_classifier;
+
+use timeout_classifier::{Classifier, Evidence};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -122,6 +125,8 @@ struct ActiveRequest {
     progress: Option<RequestProgress>,
     observed_checks: BTreeSet<PathBuf>,
     history: Option<crate::request_progress::History>,
+    classifier_evidence: Option<Evidence>,
+    classifier_deadline: Option<Duration>,
 }
 
 struct RequestProgress {
@@ -161,8 +166,33 @@ struct Ledger {
     cancellation_notes: Vec<String>,
 }
 
+impl Ledger {
+    fn register_request(&mut self, usage: &UsageRecord) {
+        self.stage_requests += 1;
+        let request = self
+            .requests
+            .entry(usage.id.clone())
+            .or_insert_with(|| Request {
+                started_at_unix_ms: usage.started_at_unix_ms,
+                activity: usage.activity.clone(),
+                context: usage.context.clone(),
+                backend: usage.backend.clone(),
+                session: usage.session_id.clone(),
+                dispatches: 0,
+                outcome: None,
+                elapsed_ms: 0,
+                reported_cost_usd: None,
+                progress_extensions: Vec::new(),
+                watchdog: None,
+            });
+        request.dispatches += 1;
+        request.outcome = None;
+    }
+}
+
 /// Owned for the runner process lifetime; serialized independently of stage state.
 pub struct Guard {
+    classifier: Classifier,
     corpus: crate::corpus::Capture,
     directory: PathBuf,
     ledger: Mutex<Ledger>,
@@ -271,6 +301,7 @@ impl Run {
             }
         }
         let guard = Guard {
+            classifier: Classifier::default(),
             corpus: crate::corpus::Capture::open(&self.directory),
             directory: self.directory.clone(),
             saved_active_ms: ledger.active_ms,
@@ -369,20 +400,24 @@ impl Guard {
             .unwrap()
             .policy
             .request_progress_grace_seconds;
-        if let Some(grace) = grace {
+        {
             let mut active = self.active_request.lock().unwrap();
             if let Some(request) = active.as_mut()
                 && request.id == usage.id
-                && let Some(history) = request.history.as_mut()
             {
-                let changed = history.observe(
-                    request.started.elapsed(),
-                    Duration::from_secs(grace),
-                    kind,
-                    &data,
-                );
-                if changed && let Some(progress) = request.progress.as_mut() {
-                    progress.recheck_at = progress.recheck_at.min(request.started.elapsed());
+                if let Some(evidence) = &mut request.classifier_evidence {
+                    evidence.observe(request.started.elapsed(), kind, &data);
+                }
+                if let (Some(grace), Some(history)) = (grace, request.history.as_mut()) {
+                    let changed = history.observe(
+                        request.started.elapsed(),
+                        Duration::from_secs(grace),
+                        kind,
+                        &data,
+                    );
+                    if changed && let Some(progress) = request.progress.as_mut() {
+                        progress.recheck_at = progress.recheck_at.min(request.started.elapsed());
+                    }
                 }
             }
         }
@@ -435,27 +470,9 @@ impl Guard {
                 drop(ledger);
                 return self.stop("request_limit", "the stage exhausted its request allowance without reaching its next durable stage result");
             }
-            ledger.stage_requests += 1;
             ledger.summary_timing.finished_at_unix_ms = None;
             ledger.summary_timing.finished_active_ms = None;
-            let request = ledger
-                .requests
-                .entry(usage.id.clone())
-                .or_insert_with(|| Request {
-                    started_at_unix_ms: usage.started_at_unix_ms,
-                    activity: usage.activity.clone(),
-                    context: usage.context.clone(),
-                    backend: usage.backend.clone(),
-                    session: usage.session_id.clone(),
-                    dispatches: 0,
-                    outcome: None,
-                    elapsed_ms: 0,
-                    reported_cost_usd: None,
-                    progress_extensions: Vec::new(),
-                    watchdog: None,
-                });
-            request.dispatches += 1;
-            request.outcome = None;
+            ledger.register_request(usage);
         }
         let check_directory = self.check_directory.lock().unwrap().clone();
         let track_progress = stage_dispatch
@@ -479,6 +496,11 @@ impl Guard {
             context: usage.context.clone(),
             progress: None,
             observed_checks: BTreeSet::new(),
+            classifier_evidence: (stage_dispatch
+                && self.classifier.enabled()
+                && self.preflight_deadline.lock().unwrap().is_none())
+            .then(Evidence::default),
+            classifier_deadline: None,
         });
         self.save()?;
         self.corpus.observe(|capture| capture.start(usage));
@@ -486,9 +508,17 @@ impl Guard {
     }
 
     pub(crate) fn record_usage(&self, usage: &UsageRecord) {
-        self.corpus.observe(|capture| {
-            capture.finish(usage, self.check_directory.lock().unwrap().as_deref())
-        });
+        let mut active = self.active_request.lock().unwrap();
+        if active
+            .as_ref()
+            .is_some_and(|request| request.id == usage.id)
+        {
+            self.corpus.observe(|capture| {
+                capture.finish(usage, self.check_directory.lock().unwrap().as_deref())
+            });
+            *active = None;
+        }
+        drop(active);
         {
             let mut ledger = self.ledger.lock().unwrap();
             if let Some(request) = ledger.requests.get_mut(&usage.id) {
@@ -500,7 +530,6 @@ impl Guard {
                     .filter(|cost| cost.is_finite() && *cost >= 0.0);
             }
         }
-        *self.active_request.lock().unwrap() = None;
         if let Err(error) = self.save() {
             *self.failure.lock().unwrap() =
                 Some(format!("could not preserve policy accounting: {error:#}"));
@@ -709,7 +738,12 @@ impl Guard {
         Ok(())
     }
 
-    pub(crate) fn poll(&self) -> Result<()> {
+    #[cfg(test)]
+    fn poll(&self) -> Result<()> {
+        self.poll_with_ui(&crate::usage::tests::RecordingUi::default())
+    }
+
+    pub(crate) fn poll_with_ui(&self, ui: &impl Ui) -> Result<()> {
         self.check(false)?;
         self.corpus.observe(|capture| {
             capture.sample(
@@ -732,7 +766,8 @@ impl Guard {
         let reassess_at = request
             .progress
             .as_ref()
-            .map_or(Duration::from_secs(limit), |p| p.recheck_at);
+            .map_or(Duration::from_secs(limit), |p| p.recheck_at)
+            .max(request.classifier_deadline.unwrap_or_default());
         let wait_expired = request
             .history
             .as_mut()
@@ -741,7 +776,11 @@ impl Guard {
         if let (Some(history), Some(grace)) = (request.history.as_mut(), grace) {
             history.sample(elapsed, Duration::from_secs(grace), reassess);
         }
-        if !reassess {
+        if !reassess
+            || request
+                .classifier_deadline
+                .is_some_and(|deadline| elapsed < deadline)
+        {
             return Ok(());
         }
         let progress_state = request
@@ -871,14 +910,14 @@ impl Guard {
             .is_some_and(|p| p.receipt.is_some());
         let implementation = request.history.is_some();
         let id = request.id.clone();
+        let packet = request
+            .classifier_evidence
+            .take()
+            .map(|evidence| evidence.packet(request, elapsed, limit, progress_state.as_ref()));
+        let extended = request.classifier_deadline.is_some();
+        let context = request.context.clone();
+        let repo = request.repo.clone();
         drop(active);
-        self.ledger
-            .lock()
-            .unwrap()
-            .requests
-            .get_mut(&id)
-            .unwrap()
-            .watchdog = progress_state;
         let reason = if extended_check {
             "the active model request stopped making check progress; its stage remains incomplete"
         } else if implementation {
@@ -886,6 +925,65 @@ impl Guard {
         } else {
             "the active model request exceeded its time allowance; its stage is incomplete and requires diagnosis before another attempt"
         };
+        self.ledger
+            .lock()
+            .unwrap()
+            .requests
+            .get_mut(&id)
+            .unwrap()
+            .watchdog = progress_state;
+        if let Some(packet) = packet {
+            let result = self.classify_timeout(ui, &repo, &context, &packet)?;
+            self.check(false)?;
+            let extend = self.classifier.mode == crate::cli::TimeoutClassifier::On
+                && result.permits_extension();
+            let note = result.description(self.classifier.mode);
+            self.corpus.observe(|capture| {
+                capture.decision(
+                    "timeout_classifier",
+                    if extend { "extend" } else { "stop" },
+                    serde_json::json!({"request_id":id,"assessment":note}),
+                )
+            });
+            if extend {
+                let extra = Duration::from_secs(limit.min(900));
+                if let Some(request) = self.active_request.lock().unwrap().as_mut() {
+                    request.classifier_deadline = Some(elapsed.saturating_add(extra));
+                }
+                self.ledger
+                    .lock()
+                    .unwrap()
+                    .requests
+                    .get_mut(&id)
+                    .unwrap()
+                    .progress_extensions
+                    .push(ProgressExtension {
+                        receipt: None,
+                        outcome: "timeout_classifier".into(),
+                        extra_seconds: extra.as_secs(),
+                        evidence: Some(serde_json::json!(note)),
+                    });
+                ui.warn(&format!(
+                    "{note}. Continuing this request for up to {}s.",
+                    extra.as_secs()
+                ));
+                return self.save();
+            }
+            let hint = if self.classifier.mode == crate::cli::TimeoutClassifier::ReportOnly
+                && result.permits_extension()
+            {
+                " To use the classifier for future timeouts, resume with --resume --timeout-classifier on."
+            } else {
+                ""
+            };
+            return self.stop("request_timeout", &format!("{reason}. {note}.{hint}"));
+        }
+        if extended {
+            return self.stop(
+                "request_timeout",
+                &format!("{reason}. The timeout classifier's one extension has elapsed."),
+            );
+        }
         self.stop("request_timeout", reason)
     }
 
@@ -915,6 +1013,7 @@ impl Guard {
                     .filter(|p| p.receipt.is_some())
                     .map_or(limit, |progress| progress.valid_until)
                     .max(observed)
+                    .max(request.classifier_deadline.unwrap_or_default())
                     .saturating_sub(elapsed)
             });
         if let Some(limit) = ledger.policy.max_active_seconds {

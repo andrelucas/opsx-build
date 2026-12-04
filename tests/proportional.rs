@@ -208,10 +208,91 @@ fn timed_apply(mode: &str) -> (Fixture, Output, Value) {
         .as_object()
         .unwrap()
         .values()
-        .find(|request| request["context"]["stage"] == "Apply")
+        .find(|request| {
+            request["context"]["stage"] == "Apply"
+                && request["activity"] != "Classifying request timeout"
+        })
         .unwrap()
         .clone();
     (f, output, apply)
+}
+
+#[test]
+fn unattended_execute_uses_the_classifier_from_first_launch() {
+    let fixture = Fixture::new();
+    let policy = fixture.root.join("classifier-policy.json");
+    fs::write(
+        &policy,
+        r#"{"max_request_seconds":3,"request_progress_grace_seconds":null}"#,
+    )
+    .unwrap();
+    let completed = fixture.execute_with(
+        "progress-classifier",
+        &[
+            &format!("--operating-policy={}", policy.display()),
+            "--timeout-classifier=on",
+        ],
+    );
+    Fixture::success(&completed);
+    assert_eq!(fixture.state()["stage"], "done");
+    assert!(fixture.root.join("repo/.git/gate-calls").is_file());
+    let packets = fs::read_to_string(fixture.root.join("classifications.jsonl")).unwrap();
+    assert_eq!(packets.lines().count(), 1);
+}
+
+#[test]
+fn timeout_classifier_report_then_one_unattended_resume() {
+    let fixture = Fixture::new();
+    let policy = fixture.root.join("classifier-policy.json");
+    fs::write(
+        &policy,
+        r#"{"max_request_seconds":3,"request_progress_grace_seconds":null}"#,
+    )
+    .unwrap();
+    let stopped = fixture.execute_with(
+        "progress-classifier",
+        &[&format!("--operating-policy={}", policy.display())],
+    );
+    let message = String::from_utf8_lossy(&stopped.stderr);
+    assert!(
+        !stopped.status.success() && message.contains("(report-only) recommends EXTEND"),
+        "{message}"
+    );
+    assert_eq!(fixture.state()["stage"], "apply");
+    assert!(!fixture.root.join("repo/.git/gate-calls").exists());
+
+    let resumed = fixture
+        .command()
+        .env("PROPORTIONAL_MODE", "progress-classifier")
+        .args(["--resume", "--timeout-classifier", "on"])
+        .output()
+        .unwrap();
+    Fixture::success(&resumed);
+    assert_eq!(fixture.state()["stage"], "done");
+    assert!(fixture.root.join("repo/.git/gate-calls").is_file());
+    let packets = fs::read_to_string(fixture.root.join("classifications.jsonl")).unwrap();
+    assert_eq!(packets.lines().count(), 2);
+    assert!(!packets.contains("fixture-sensitive"));
+    let directory = PathBuf::from(fixture.state()["operating"]["directory"].as_str().unwrap());
+    let ledger: Value =
+        serde_json::from_slice(&fs::read(directory.join("ledger.json")).unwrap()).unwrap();
+    let requests = ledger["requests"].as_object().unwrap();
+    assert_eq!(
+        requests
+            .values()
+            .filter(|r| r["activity"] == "Classifying request timeout"
+                && r["reported_cost_usd"] == 0.02
+                && r["outcome"] == "classified")
+            .count(),
+        2
+    );
+    assert_eq!(
+        requests
+            .values()
+            .filter(|r| r["progress_extensions"][0]["outcome"] == "timeout_classifier")
+            .count(),
+        1
+    );
 }
 
 #[test]

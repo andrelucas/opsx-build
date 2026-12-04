@@ -610,7 +610,7 @@ impl<'a, U: Ui> ProcessRunner<'a, U> {
             if !cancelled && backend_control.is_none() && review_cleanup.is_none() {
                 if spec.policy_request
                     && let Some(guard) = self.ui.operating_policy()
-                    && let Err(error) = guard.poll()
+                    && let Err(error) = guard.poll_with_ui(self.ui)
                 {
                     if let Err(cleanup) = on_control(&StreamControl::Interrupt) {
                         guard.cancellation_unconfirmed(cleanup.to_string());

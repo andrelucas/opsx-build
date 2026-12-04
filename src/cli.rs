@@ -26,6 +26,25 @@ pub enum BackendKind {
     Codex,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, ValueEnum)]
+#[serde(rename_all = "kebab-case")]
+pub enum TimeoutClassifier {
+    #[default]
+    ReportOnly,
+    On,
+    Off,
+}
+
+impl TimeoutClassifier {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::ReportOnly => "report-only",
+            Self::On => "on",
+            Self::Off => "off",
+        }
+    }
+}
+
 impl BackendKind {
     pub(crate) fn skill_directory(self) -> &'static str {
         match self {
@@ -68,6 +87,7 @@ pub struct Cli {
     pub obligation_inventory: Option<PathBuf>,
     pub operating_policy: Option<PathBuf>,
     pub operating_policy_explicit: bool,
+    pub timeout_classifier: TimeoutClassifier,
     pub acceptance_files: Vec<PathBuf>,
     pub acceptance_commands: Vec<String>,
     pub acceptance_disabled: bool,
@@ -546,6 +566,10 @@ pub(crate) struct CliArgs {
     #[arg(long, value_name = "PATH")]
     operating_policy: Option<PathBuf>,
 
+    /// Consult the frontier at a request timeout (default: report-only). On permits one bounded extension per request.
+    #[arg(long, value_enum)]
+    timeout_classifier: Option<TimeoutClassifier>,
+
     /// Maintainer acceptance command run via /bin/sh -c from the campaign root (repeatable).
     #[arg(long, value_name = "COMMAND", overrides_with = "no_acceptance_checks")]
     acceptance_command: Vec<String>,
@@ -932,6 +956,7 @@ struct FileConfig {
     sidecar_root: Option<PathBuf>,
     local_only: Option<bool>,
     frontier_worker: Option<bool>,
+    timeout_classifier: Option<TimeoutClassifier>,
     yolo: Option<bool>,
     harness_sandbox: Option<bool>,
     #[serde(rename = "loop")]
@@ -1214,6 +1239,10 @@ fn resolve_values(args: CliArgs, config: FileConfig, config_path: Option<PathBuf
     Ok(Cli {
         operating_policy_explicit: args.operating_policy.is_some(),
         operating_policy: args.operating_policy,
+        timeout_classifier: args
+            .timeout_classifier
+            .or(config.timeout_classifier)
+            .unwrap_or_default(),
         request,
         execute,
         rewind_target,
@@ -1490,6 +1519,10 @@ fn role_setting(name: &str, role: &str) -> bool {
 /// A complete, non-secret snapshot. `default` explicitly prevents profile inheritance.
 pub(crate) fn settings_snapshot(cli: &Cli) -> Vec<String> {
     let mut args = Vec::new();
+    args.push(format!(
+        "--timeout-classifier={}",
+        cli.timeout_classifier.as_str()
+    ));
     if let Some(path) = &cli.operating_policy {
         args.push(format!("--operating-policy={}", path.display()));
     }

@@ -17,9 +17,9 @@ output/provider retry, remediation and capacity-recovery limits still apply.
 | --- | --- | --- |
 | `max_no_progress_reviews` | 2 | Bounds three separate counts after a baseline review. These cover repair/review transitions without an independent closure, transitions with unassessable evidence, and fresh Verify sessions repeating the same partial review. |
 | `max_recurring_finding_reviews` | 2 | Reopening rounds for the same independently closed finding within a change. Other closures cannot disguise repeated regression of that finding. |
-| `max_requests_per_stage` | 12 | Runner-dispatched backend requests for a stage/change, including continuations, compatibility retries and billable compaction/naming operations. |
+| `max_requests_per_stage` | 12 | Runner-dispatched backend requests for a stage/change, including continuations, compatibility retries, timeout classifier calls and billable compaction/naming operations. |
 | `max_replans_without_verified_progress` | 2 | Capacity-recovery attempts without an intervening independent Verify/acceptance milestone. Checked before restoring a candidate's baseline. |
-| `max_request_seconds` | 3600 | Apply/Repair reassessment point; other model requests retain this runtime limit. |
+| `max_request_seconds` | 3600 | Initial allowance for a model request. Apply/Repair also reassess observed progress. |
 | `request_progress_grace_seconds` | 900, or 1800 with `--frontier-worker` | Reassessment window after fresh implementation or check observations in Apply/Repair. |
 | `max_active_seconds` | unset | Optional cumulative active time across normal resumes, including independent acceptance. Paused/offline time is excluded. |
 
@@ -104,13 +104,12 @@ Within the original request allowance the agent can collect the result of the
 background task. Beyond that allowance the watchdog looks for independent
 evidence, such as a live check receipt, another eligible check still within its
 deadline, or recent implementation work. Once the allowance and supporting
-evidence have both expired, the watchdog stops the request. A late notification
+evidence have both expired, the watchdog reaches its timeout decision. A late notification
 without a command exit code earns no additional time. If telemetry provides no
 wait bound, the pending observation gets only one grace window from its start. A missing
 result is not independent proof that an OS process is live. Prefer the check
 helper for exact command/runtime inputs, externally changing dependencies and
-independently observed process liveness. These rules are deterministic signals,
-not semantic correctness judgments; no model classifier is called.
+independently observed process liveness. These checks run before the timeout classifier.
 
 The existing `opsx-build check` receipt rules also remain in force. An eligible
 check can run within its own timeout or earn the selected grace window after new
@@ -124,14 +123,54 @@ deadline. The helper's repeat rules cannot be bypassed through its raw tool
 telemetry.
 
 The runner rechecks live receipts, records the evidence for continuing, and
-stops when that evidence expires. Apply and Repair have no fixed worker-stage
+reaches the timeout decision when that evidence expires. Apply and Repair have no fixed worker-stage
 deadline: `local_worker_timeout_minutes` still bounds Explore, Propose and Verify.
 The initial allowance remains the first reassessment point. No-progress reviews,
 recurring findings, stage request counts, replans, cumulative active-time limits
 and individual check timeouts remain in force. Contract preflight,
 transport/control operations, compaction and independent acceptance keep their
 own deadlines. Set `request_progress_grace_seconds` to another positive number to
-change the window after a result, or to `null` for a fixed request limit.
+change the window after a result, or to `null` to disable evidence-based progress
+extensions. Use `--timeout-classifier off` as well for a fixed request limit.
+
+## Timeout classifier
+
+With a configured Claude frontier, `--timeout-classifier report-only` is the
+default. When a stage request would time out, the runner asks that frontier for
+one tool-free assessment. The campaign stops at the usual checkpoint, and the
+stop report shows the recommendation, reasoning and expected next observation.
+
+Use `on` to let an unattended run act on an `EXTEND` recommendation. The same
+live agent request gets one extension of up to 15 minutes, capped at its original
+request allowance. Ordinary progress checks still apply after that interval.
+`STOP`, `INSUFFICIENT`, an unavailable classifier or an invalid recommendation
+preserves the timeout. The classifier call has a 30-second limit, consumes one
+remaining stage request, and appears in the usage journal. An empty evidence
+packet or an exhausted stage request budget skips the call. The cumulative active
+time limit, local worker stage deadlines, preflight, cancellation and acceptance
+gates retain their own limits. Control operations such as compaction use their
+ordinary timeout.
+
+```sh
+opsx-build --timeout-classifier on execute
+opsx-build --resume --timeout-classifier on
+```
+
+Both commands apply the setting to future timeouts. Resume starts at the normal
+checkpoint. It asks for a fresh assessment if that invocation reaches a timeout.
+To save the mode in the campaign, include the flag during `autoconfigure`.
+A launch or resume flag overrides the campaign setting for that invocation.
+Use `--timeout-classifier off` to skip these frontier calls. Local-only runs and
+other frontier backends use the ordinary watchdog in report-only mode. Explicit
+`on` requires a Claude frontier.
+
+The classifier receives a bounded summary assembled at the timeout. It includes
+stage and timing, recent tool names, recognized command words, call/result
+fingerprints, exit status and output lengths, plus available watchdog
+observations and check receipts for the active stage and change. Source files, full commands, output text and conversation history
+are omitted. An extension requires a specific next observation and a reference
+to evidence in the packet. Stage completion still requires the ordinary result
+and its independent gates.
 
 ## Durable state and reports
 
