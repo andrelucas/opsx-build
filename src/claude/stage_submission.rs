@@ -2,28 +2,42 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
-use super::{StageResult, structured_stage_result};
+use super::{StageProtocol, StageResult, structured_stage_result};
+use crate::state::Stage;
 
-/// Claude can acknowledge a review, then keep the print process alive for background monitors.
-pub(crate) struct VerifySubmission<'a> {
+/// Claude can acknowledge a stage result and keep the print process alive for monitors.
+pub(crate) struct StageSubmission<'a> {
     session: &'a str,
+    stage: Stage,
     call: Option<String>,
     input: Value,
     accepted: Option<(Instant, StageResult)>,
 }
 
-impl<'a> VerifySubmission<'a> {
-    pub(crate) fn new(session: &'a str) -> Self {
-        Self {
+impl<'a> StageSubmission<'a> {
+    pub(crate) fn for_request(
+        session: &'a str,
+        protocol: StageProtocol,
+        stage: Option<&str>,
+    ) -> Option<Self> {
+        let stage = match protocol {
+            StageProtocol::Verify => Stage::Verify,
+            StageProtocol::Worker if stage == Some(Stage::Apply.title()) => Stage::Apply,
+            _ => return None,
+        };
+        Some(Self {
             session,
+            stage,
             call: None,
             input: Value::Null,
             accepted: None,
-        }
+        })
     }
 
     pub(crate) fn clear(&mut self) {
-        *self = Self::new(self.session);
+        self.call = None;
+        self.input = Value::Null;
+        self.accepted = None;
     }
 
     pub(crate) fn finish_at(&self) -> Option<Instant> {
@@ -34,6 +48,30 @@ impl<'a> VerifySubmission<'a> {
 
     pub(crate) fn into_result(self) -> Option<StageResult> {
         self.accepted.map(|(_, report)| report)
+    }
+
+    fn accepts_input(&self) -> bool {
+        if !self.input["summary"].is_string() {
+            return false;
+        }
+        match self.stage {
+            // The worker schema has exactly two fields. An intermediate
+            // INCOMPLETE submission can be followed by more work in this turn.
+            Stage::Apply => {
+                self.input["opsx_status"] == "READY"
+                    && self
+                        .input
+                        .as_object()
+                        .is_some_and(|fields| fields.len() == 2)
+            }
+            Stage::Verify => {
+                matches!(
+                    self.input["opsx_status"].as_str(),
+                    Some("VERIFIED" | "RETRY" | "BLOCKED" | "INCOMPLETE")
+                ) && self.input["review"].is_object()
+            }
+            _ => false,
+        }
     }
 
     pub(crate) fn observe(&mut self, line: &str) {
@@ -84,12 +122,7 @@ impl<'a> VerifySubmission<'a> {
                     if !succeeded {
                         self.clear();
                     } else if self.accepted.is_none()
-                        && matches!(
-                            self.input["opsx_status"].as_str(),
-                            Some("VERIFIED" | "RETRY" | "BLOCKED" | "INCOMPLETE")
-                        )
-                        && self.input["summary"].is_string()
-                        && self.input["review"].is_object()
+                        && self.accepts_input()
                         && let Ok(report) = structured_stage_result(&self.input, Some(self.session))
                     {
                         self.accepted = Some((Instant::now(), report));

@@ -161,6 +161,30 @@ elif stage in ("apply", "repair"):
         Path(".git/early-startup").write_text(observed)
     if change.is_dir():
         (change / "tasks.md").write_text("- [x] 1.1 Repair the program, test it and write DELIVERY.md.\n")
+    if mode in ("cleanup-repair-monitors", "cleanup-repair-closed-stdin") and stage == "apply" and not state["bootstrap"]:
+        # Minimized from the 4 Dec cleanup-repair Apply session. The runner
+        # assigns a new session ID here; the two tool call IDs are from the incident.
+        session = sys.argv[sys.argv.index("--session-id") + 1]
+        def submit(call, status, summary):
+            block = {"type": "tool_use", "id": call, "name": "StructuredOutput",
+                     "input": {"opsx_status": status, "summary": summary}}
+            ack = {"type": "tool_result", "tool_use_id": call, "content": "Structured output provided successfully"}
+            for role, content in [("assistant", block), ("user", ack)]:
+                print(json.dumps({"type": role, "session_id": session, "parent_tool_use_id": None,
+                                  "message": {"content": [content]}}), flush=True)
+        monitors = [subprocess.Popen(["sleep", "30"]) for _ in range(2)]
+        submit("toolu_013XSKaHsrWFuq4uhiFuhZcT", "INCOMPLETE", "Waiting for versioned-native.")
+        # The real gap was four minutes. A premature recovery on INCOMPLETE
+        # would end this turn before READY.
+        time.sleep(2.5)
+        submit("toolu_01NtU7XpeqMEnzbeRCVqs7He", "READY", "versioned-native 56/56 and models passed.")
+        if mode == "cleanup-repair-closed-stdin":
+            print(json.dumps({"type": "result", "subtype": "success", "session_id": session,
+                              "structured_output": result}), flush=True)
+            assert sys.stdin.read(1) == ""
+        for monitor in monitors:
+            monitor.wait()
+        raise SystemExit
 elif stage == "verify":
     if not state["bootstrap"]:
         assert Path("DELIVERY.md").is_file(), "The required delivery report was not implemented"

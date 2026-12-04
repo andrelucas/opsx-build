@@ -218,6 +218,40 @@ fn timed_apply(mode: &str) -> (Fixture, Output, Value) {
 }
 
 #[test]
+fn s3_versioning_cleanup_repair_apply_advances_to_verify_with_lingering_monitors() {
+    for mode in ["cleanup-repair-monitors", "cleanup-repair-closed-stdin"] {
+        let fixture = Fixture::new();
+        let policy = fixture.root.join("monitor-policy.json");
+        fs::write(
+            &policy,
+            r#"{"max_request_seconds":12,"request_progress_grace_seconds":null}"#,
+        )
+        .unwrap();
+        let output = fixture.execute_with(
+            mode,
+            &[
+                &format!("--operating-policy={}", policy.display()),
+                "--timeout-classifier=off",
+            ],
+        );
+        Fixture::success(&output);
+        let stages: Vec<_> = fixture
+            .calls()
+            .into_iter()
+            .filter(|call| call["bootstrap"] == false)
+            .map(|call| call["stage"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(stages.iter().filter(|s| *s == "apply").count(), 1);
+        assert!(
+            stages.windows(2).any(|w| w == ["apply", "verify"]),
+            "{stages:?}"
+        );
+        assert_eq!(fixture.state()["stage"], "done");
+        assert!(fixture.root.join("repo/.git/gate-calls").is_file());
+    }
+}
+
+#[test]
 fn unattended_execute_uses_the_classifier_from_first_launch() {
     let fixture = Fixture::new();
     let policy = fixture.root.join("classifier-policy.json");

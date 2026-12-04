@@ -3,6 +3,10 @@ use serde_json::json;
 
 const SESSION: &str = "ee2c3d39-30ac-42d2-a361-5d72f1e5781c";
 
+fn verify_tracker() -> StageSubmission<'static> {
+    StageSubmission::for_request(SESSION, StageProtocol::Verify, Some("Verify")).unwrap()
+}
+
 fn submission(id: &str) -> (Value, Value) {
     let report = json!({
         "opsx_status": "VERIFIED",
@@ -30,7 +34,7 @@ fn only_an_acknowledged_current_session_review_can_be_recovered() {
         ("/message/content/0/tool_use_id", json!("another-call")),
         ("/message/content/0/content", json!("error handling tool")),
     ] {
-        let mut tracker = VerifySubmission::new(SESSION);
+        let mut tracker = verify_tracker();
         tracker.observe(&call.to_string());
         let mut other = ack.clone();
         *other.pointer_mut(pointer).unwrap() = value;
@@ -44,14 +48,14 @@ fn only_an_acknowledged_current_session_review_can_be_recovered() {
         ("/message/content/0/input/review", json!({})),
         ("/message/content/0/input/opsx_status", json!("READY")),
     ] {
-        let mut tracker = VerifySubmission::new(SESSION);
+        let mut tracker = verify_tracker();
         let mut other = call.clone();
         *other.pointer_mut(pointer).unwrap() = value;
         tracker.observe(&other.to_string());
         tracker.observe(&ack.to_string());
         assert!(tracker.finish_at().is_none(), "{pointer}");
     }
-    let mut tracker = VerifySubmission::new(SESSION);
+    let mut tracker = verify_tracker();
     tracker.observe(&call.to_string());
     assert!(tracker.finish_at().is_none());
     let mut rejected = ack.clone();
@@ -68,8 +72,50 @@ fn only_an_acknowledged_current_session_review_can_be_recovered() {
 }
 
 #[test]
+fn only_apply_uses_an_acknowledged_worker_ready() {
+    for stage in [None, Some("Explore"), Some("Repair")] {
+        assert!(StageSubmission::for_request(SESSION, StageProtocol::Worker, stage).is_none());
+    }
+    assert!(StageSubmission::for_request(SESSION, StageProtocol::Ready, Some("Apply")).is_none());
+
+    let (mut call, ack) = submission("apply-status");
+    let input = "/message/content/0/input";
+    for invalid in [
+        json!({"opsx_status":"INCOMPLETE","summary":"Waiting for versioned-native."}),
+        json!({"opsx_status":"BLOCKED","summary":"Input required."}),
+        json!({"opsx_status":"TOO_LARGE","summary":"Capacity reached."}),
+        json!({"opsx_status":"READY"}),
+        json!({"opsx_status":"READY","summary":"Wrong schema","review":{}}),
+    ] {
+        let mut tracker =
+            StageSubmission::for_request(SESSION, StageProtocol::Worker, Some("Apply")).unwrap();
+        *call.pointer_mut(input).unwrap() = invalid;
+        tracker.observe(&call.to_string());
+        tracker.observe(&ack.to_string());
+        assert!(tracker.finish_at().is_none());
+    }
+    let mut tracker =
+        StageSubmission::for_request(SESSION, StageProtocol::Worker, Some("Apply")).unwrap();
+    *call.pointer_mut(input).unwrap() =
+        json!({"opsx_status":"READY","summary":"versioned-native 56/56 and models passed."});
+    tracker.observe(&call.to_string());
+    assert!(tracker.finish_at().is_none());
+    let mut wrong_ack = ack.clone();
+    wrong_ack["message"]["content"][0]["tool_use_id"] = json!("other-call");
+    tracker.observe(&wrong_ack.to_string());
+    assert!(tracker.finish_at().is_none());
+    tracker.observe(&ack.to_string());
+    assert!(tracker.finish_at().is_some());
+
+    // A new tool action during the grace window supersedes the submission.
+    call["message"]["content"][0]["name"] = json!("Bash");
+    tracker.observe(&call.to_string());
+    assert!(tracker.into_result().is_none());
+}
+
+#[test]
 fn repeated_submissions_keep_the_original_deadline_until_the_review_changes() {
-    let mut tracker = VerifySubmission::new(SESSION);
+    let mut tracker = verify_tracker();
     let (call, ack) = submission("first");
     tracker.observe(&call.to_string());
     tracker.observe(&ack.to_string());
@@ -92,7 +138,7 @@ fn acknowledged_review_goes_through_normal_coverage_validation() {
     call["message"]["content"][0]["input"]["review"]["areas"][0]["status"] = json!("partial");
     ack["message"]["content"][0]["content"] =
         json!([{"type":"text","text":"Structured output provided successfully"}]);
-    let mut tracker = VerifySubmission::new(SESSION);
+    let mut tracker = verify_tracker();
     tracker.observe(&call.to_string());
     tracker.observe(&ack.to_string());
     assert_eq!(

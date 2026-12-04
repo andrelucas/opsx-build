@@ -367,15 +367,22 @@ impl<'a, U: Ui> ProcessRunner<'a, U> {
         F: FnMut(&str),
         C: FnMut(&StreamControl) -> Result<BackendStreamControlDisposition>,
     {
-        self.run_streaming_with_review(spec, activity, timeout, None, on_stdout_line, on_control)
+        self.run_streaming_with_submission(
+            spec,
+            activity,
+            timeout,
+            None,
+            on_stdout_line,
+            on_control,
+        )
     }
 
-    pub(crate) fn run_streaming_with_review<F, C>(
+    pub(crate) fn run_streaming_with_submission<F, C>(
         &self,
         spec: &CommandSpec,
         activity: &str,
         timeout: Option<Duration>,
-        mut review: Option<&mut crate::claude::VerifySubmission<'_>>,
+        mut submission: Option<&mut crate::claude::StageSubmission<'_>>,
         mut on_stdout_line: F,
         mut on_control: C,
     ) -> Result<ProcessOutput>
@@ -418,8 +425,8 @@ impl<'a, U: Ui> ProcessRunner<'a, U> {
         let mut backend_control = None;
         let mut cancel_started = None;
         let mut forced_stop = false;
-        let mut review_cleanup = None;
-        let mut stopped_after_review = false;
+        let mut submission_cleanup = None;
+        let mut stopped_after_submission = false;
         let started_at = std::time::Instant::now();
         let mut child_stdin = child.stdin.take();
         let mut sent_messages = usize::from(spec.initial_stdin.is_some());
@@ -451,7 +458,7 @@ impl<'a, U: Ui> ProcessRunner<'a, U> {
                 Ok(PipeChunk::Line(PipeKind::Stdout, line)) => {
                     let trimmed = line.trim_end_matches(['\r', '\n']);
                     on_stdout_line(trimmed);
-                    if let Some(review) = review.as_deref_mut()
+                    if let Some(submission) = submission.as_deref_mut()
                         && !cancelled
                     {
                         if pending_interrupt.is_some()
@@ -464,9 +471,9 @@ impl<'a, U: Ui> ProcessRunner<'a, U> {
                                 })
                             )
                         {
-                            review.clear();
+                            submission.clear();
                         } else {
-                            review.observe(trimmed);
+                            submission.observe(trimmed);
                         }
                     }
                     if trimmed.contains(MODEL_CONFUSION_REJECTION_MARKER) {
@@ -485,8 +492,8 @@ impl<'a, U: Ui> ProcessRunner<'a, U> {
                                 ));
                             } else {
                                 model_confusion_compaction_attempted = true;
-                                if let Some(review) = review.as_deref_mut() {
-                                    review.clear();
+                                if let Some(submission) = submission.as_deref_mut() {
+                                    submission.clear();
                                 }
                                 pending_interrupt = Some(PendingInterrupt {
                                     request_id,
@@ -598,8 +605,8 @@ impl<'a, U: Ui> ProcessRunner<'a, U> {
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    if (review.as_deref().and_then(|r| r.finish_at()).is_none() && !cancelled)
-                        || review_cleanup.is_some()
+                    if (submission.as_deref().and_then(|r| r.finish_at()).is_none() && !cancelled)
+                        || submission_cleanup.is_some()
                         || child.try_wait()?.is_some()
                     {
                         break;
@@ -607,7 +614,7 @@ impl<'a, U: Ui> ProcessRunner<'a, U> {
                     thread::sleep(Duration::from_millis(50));
                 }
             }
-            if !cancelled && backend_control.is_none() && review_cleanup.is_none() {
+            if !cancelled && backend_control.is_none() && submission_cleanup.is_none() {
                 if spec.policy_request
                     && let Some(guard) = self.ui.operating_policy()
                     && let Err(error) = guard.poll_with_ui(self.ui)
@@ -647,9 +654,9 @@ impl<'a, U: Ui> ProcessRunner<'a, U> {
                 }
                 let control = self.ui.poll_stream();
                 if control != StreamControl::None
-                    && let Some(review) = review.as_deref_mut()
+                    && let Some(submission) = submission.as_deref_mut()
                 {
-                    review.clear();
+                    submission.clear();
                 }
                 match control {
                     StreamControl::None => {}
@@ -755,21 +762,21 @@ impl<'a, U: Ui> ProcessRunner<'a, U> {
             if !cancelled
                 && backend_control.is_none()
                 && pending_interrupt.is_none()
-                && review_cleanup.is_none()
-                && review
+                && submission_cleanup.is_none()
+                && submission
                     .as_deref()
                     .and_then(|r| r.finish_at())
                     .is_some_and(|at| at <= std::time::Instant::now())
             {
-                // The review was delivered. Reap the owned process group if a monitor
+                // The submission was delivered. Reap the owned process group if a monitor
                 // keeps the print session open, then drain any final protocol output.
                 child_stdin.take();
-                stopped_after_review = child.try_wait()?.is_none();
+                stopped_after_submission = child.try_wait()?.is_none();
                 kill_stream_process(&mut child)
-                    .context("closing the acknowledged Claude Verify session")?;
-                review_cleanup = Some(std::time::Instant::now());
+                    .context("closing the Claude session after acknowledged structured output")?;
+                submission_cleanup = Some(std::time::Instant::now());
             }
-            if review_cleanup.is_some_and(|at| at.elapsed() >= Duration::from_secs(2)) {
+            if submission_cleanup.is_some_and(|at| at.elapsed() >= Duration::from_secs(2)) {
                 break;
             }
             if !forced_stop
@@ -799,7 +806,7 @@ impl<'a, U: Ui> ProcessRunner<'a, U> {
                 std::os::unix::process::ExitStatusExt::signal(status) == Some(libc::SIGKILL);
             #[cfg(not(unix))]
             let killed = status.code() == Some(1);
-            status.success() || (stopped_after_review && killed)
+            status.success() || (stopped_after_submission && killed)
         });
         let succeeded =
             backend_control.is_some() || (transport_success && read_error.is_none() && !cancelled);

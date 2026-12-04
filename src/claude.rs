@@ -11,10 +11,10 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use serde_json::Value;
-mod verify_submission;
+mod stage_submission;
+pub(crate) use stage_submission::StageSubmission;
 #[cfg(test)]
 use uuid::Uuid;
-pub(crate) use verify_submission::VerifySubmission;
 
 use crate::{
     backend::{
@@ -1110,8 +1110,15 @@ impl<'a, U: Ui> ClaudeBackend<'a, U> {
         let transcript = TranscriptCursor::capture(self.repo, self.launcher, session.id());
         let mut use_schema = true;
         let mut first_attempt = true;
-        let mut submission = (self.stream_transport && protocol == StageProtocol::Verify)
-            .then(|| VerifySubmission::new(session.id().as_str()));
+        let mut submission = if self.stream_transport {
+            StageSubmission::for_request(
+                session.id().as_str(),
+                protocol,
+                usage.record.context.stage.as_deref(),
+            )
+        } else {
+            None
+        };
         let output = loop {
             let schema = use_schema.then(|| protocol.json_schema());
             let spec = build_claude_command_with_dirs(
@@ -1191,13 +1198,13 @@ impl<'a, U: Ui> ClaudeBackend<'a, U> {
 
         let result = match output_format {
             ClaudeOutputFormat::StreamJson => {
-                let acknowledged = submission.and_then(VerifySubmission::into_result);
+                let acknowledged = submission.and_then(StageSubmission::into_result);
                 let expected_session = acknowledged.as_ref().and_then(|r| r.session_id.as_deref());
                 match parse_claude_stream_output(&output.stdout, expected_session) {
                     Err(error) if is_missing_terminal_result(&error) => {
                         if let Some(report) = acknowledged {
                             self.ui.info(
-                                "Recovered the acknowledged Claude Verify report from the stream",
+                                "Recovered the acknowledged Claude stage result from the stream",
                             );
                             Ok(report)
                         } else {
@@ -1220,9 +1227,9 @@ impl<'a, U: Ui> ClaudeBackend<'a, U> {
         activity: &str,
         timeout: Option<Duration>,
         usage: &mut Attempt<'_, U>,
-        submission: Option<&mut VerifySubmission<'_>>,
+        submission: Option<&mut StageSubmission<'_>>,
     ) -> Result<ProcessOutput> {
-        self.runner.run_streaming_with_review(
+        self.runner.run_streaming_with_submission(
             &spec.clone().policy_request(),
             activity,
             timeout,
@@ -1974,7 +1981,7 @@ pub fn stage_prompt(command: &str, subject: &str, protocol: StageProtocol) -> St
 
 #[cfg(test)]
 mod tests {
-    mod verify_submission;
+    mod stage_submission;
     use super::*;
 
     #[cfg(unix)]
