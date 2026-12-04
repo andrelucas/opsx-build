@@ -1185,6 +1185,24 @@ Agents receive a preserved matching-version helper command:
 ```
 
 The helper records the actual `/bin/sh -c` exit status, elapsed time and logs.
+At launch it writes a line `check_attempt_id=<UUID>` to stderr as soon as the
+receipt and both log files can be read. A reused pass also gets its own ID.
+For a background check, retain the helper's stderr or its harness task output
+and save the ID for resume. Stdout still contains the single final JSON receipt.
+
+From a fresh shell or resumed session, use the same helper, repo and scope:
+
+```sh
+opsx-build check status "$attempt_id" --repo "$repo" --scope "$scope"
+```
+
+The lookup prints JSON with the recorded `outcome`, `exit_code`, and the
+`stdout` and `stderr` log paths for that attempt. Read those files for progress.
+A successful lookup exits zero even for a failed check. For example, a command
+that exits 7 reports `"outcome":"failed","exit_code":7`. An unknown ID in the
+requested scope produces an error. If the helper is killed before it can record
+a terminal outcome, the receipt can still say `running` after the check's deadline.
+
 Keep secrets out of command strings and logs. Inherited environment values are
 fingerprinted without storing their contents. Preserve the check's own status;
 a pipeline or trailing successful command can mask the failure of an earlier

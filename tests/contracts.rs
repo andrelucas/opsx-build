@@ -953,7 +953,12 @@ fn check_receipts_survive_resume_in_both_modes_and_cannot_waive_the_same_final_c
         assert!(
             String::from_utf8_lossy(&stopped.stderr).contains("verification repair limit reached")
         );
-        let scope = f.state()["checks"]["scope"].clone();
+        // Resume a checkpoint whose pinned helper predates 'check status'.
+        let mut checkpoint = f.state();
+        let previous_helper = checkpoint["checks"]["runner"]["path"].clone();
+        checkpoint["checks"]["runner"]["version"] = "0.39.1".into();
+        f.save_state(&checkpoint);
+        let scope = checkpoint["checks"]["scope"].clone();
         assert!(scope.is_string());
         let resumed = f.run_with("review-checks", true, &["--max-verify-retries=1"]);
         assert!(
@@ -962,6 +967,7 @@ fn check_receipts_survive_resume_in_both_modes_and_cannot_waive_the_same_final_c
             String::from_utf8_lossy(&resumed.stderr)
         );
         assert_eq!(f.state()["checks"]["scope"], scope);
+        assert_ne!(f.state()["checks"]["runner"]["path"], previous_helper);
         let receipts = (1..=4)
             .map(|count| {
                 serde_json::from_slice::<serde_json::Value>(
@@ -980,6 +986,8 @@ fn check_receipts_survive_resume_in_both_modes_and_cannot_waive_the_same_final_c
         for count in 2..=5 {
             let prompt = fs::read_to_string(f.root.join(format!("args-{count}"))).unwrap();
             assert!(prompt.contains("RECORDED EXECUTION EVIDENCE"));
+            assert!(prompt.contains("check_attempt_id=<UUID>"));
+            assert!(prompt.contains("check status "));
             assert!(prompt.contains("Do not run a standalone full suite"));
             assert!(prompt.contains("Independent Verify still reviews the work"));
             assert!(prompt.contains("required fresh checks in its own stage"));

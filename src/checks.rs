@@ -10,11 +10,11 @@ use std::{
 };
 
 use anyhow::{Context as _, Result, bail};
-use clap::Parser;
+use clap::{Parser, Subcommand};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    git::metadata_dir,
+    git::metadata_path,
     process::{configure_stream_process, kill_stream_process, shell_quote},
     runner_executable::RunnerExecutable,
     ui::{TerminalUi, Ui},
@@ -87,6 +87,7 @@ impl History {
         ui: &U,
     ) -> Result<String> {
         let directory = directory(repo, self.scope, ui)?;
+        fs::create_dir_all(&directory)?;
         let context = Context {
             change: change.to_owned(),
             stage: stage.to_owned(),
@@ -109,15 +110,18 @@ impl History {
             "tools": ["<executable tool>"], "additional_inputs": [], "review_only": [],
             "runtime": "unknown", "runtime_reason": "<runtime and dependency limitations>", "timeout_seconds": 600,
         });
-        let mut text = format!(
-            "\n\nRECORDED EXECUTION EVIDENCE\nFor checks you need to run, prefer {} check --repo {} --scope {} with one JSON object on stdin (not a product file). Example:\n{example}\n",
-            shell_quote(&runner.path.to_string_lossy()),
+        let helper = shell_quote(&runner.path.to_string_lossy());
+        let location = format!(
+            "--repo {} --scope {}",
             shell_quote(&repo.to_string_lossy()),
-            self.scope,
+            self.scope
+        );
+        let mut text = format!(
+            "\n\nRECORDED EXECUTION EVIDENCE\nFor checks you need to run, prefer {helper} check {location} with one JSON object on stdin (not a product file). Example:\n{example}\n",
         );
         text.push_str("Choose checks by coverage within this stage. Inspect what the required project gate actually runs. Do not run a standalone full suite and then a gate that already includes that suite on unchanged inputs. Use focused tests while developing, then one encompassing gate for final validation in this stage; add checks only for uncovered requirements, changed inputs, failures or an explicit fresh-check policy. Independent Verify still reviews the work and runs required fresh checks in its own stage; an Apply pass does not replace that review or those executions. The runner's final acceptance remains a separate execution even if the same gate passed earlier.\n");
         text.push_str("The helper executes /bin/sh -c, retains actual stdout/stderr and exit status under private Git metadata, and returns a JSON receipt with evidence paths. Keep secrets out of commands and logs. Use a stable key for the same check within this change. It may reuse only the latest successful receipt with identical execution inputs and intact logs; a failure never falls back to an older pass. Do not claim reused execution ran in this stage.\nAll tracked and non-ignored files in both repositories are inputs by default, including shared helpers, tests, build/dependency configuration and governing requirements. List ignored/external dependencies and fixtures in additional_inputs (paths relative to cwd or absolute), and all executable tools in tools. The helper fingerprints executable bytes; this does not discover transitive dependencies, libraries, services or toolchains. Use runtime unknown unless you establish that this complete execution boundary and runtime premises are stable; live services, clocks, native/system qualification or unknown impact require fresh execution (runtime live or unknown). Explain the premise in runtime_reason.\nFor an individual evidence-only file that the command does not consume, review_only may contain {\"path\":\"absolute/file/path\",\"reason\":\"why this command does not consume it\"}. Establish that boundary before declaring it. No directory/glob or blanket documentation exclusions; protected inputs cannot be excluded. These declarations are diagnostic claims for independent review, not coverage or acceptance waivers. An affected/shared input, missing dependency/tool identity, new failing evidence or an explicit fresh-check requirement requires execution; use runtime unknown to force it. Review source conditions, test adequacy and declared boundaries independently. Missing receipts do not fabricate failures or require unrelated checks. The runner's final acceptance commands, order and timeouts are unchanged and always independent of this cache.\n");
-        text.push_str("If a tool wait expires or the harness moves a check to the background, collect the original task's result using its handle or recorded output before starting another copy.\n");
+        text.push_str(&format!("Launch long-running checks through the helper. Save the check_attempt_id=<UUID> from its launch stderr in your handoff. After a tool wait expires or a session resumes, use the saved ID with {helper} check status \"$attempt_id\" {location}. Read the returned stdout and stderr log paths for progress. Use outcome and exit_code for completion. If the helper exits with the receipt still marked running, report that its final outcome is unknown. Do not start a pgrep or ps | grep watcher or relaunch a check to discover its result. For a command run outside the helper, retain the original harness task handle and collect its exit status.\n"));
         text.push_str("Preserve the check's own exit status; do not hide failures behind a pipeline or trailing echo/tail. If the helper is unavailable or unsuitable for the required interface/sandbox, run the required check normally with existing permissions and report its actual outcome and limitations. No reusable receipt is claimed for that execution.\n");
         text.push_str("Input fingerprinting is skipped when runtime is live/unknown or executable tools are undeclared, since those checks must run fresh. For reusable checks, dependency traversal is bounded to 4096 entries and 64 MiB; exceeding the budget disables reuse and executes the command normally. Declare actual dependencies, not entire mutable build/module caches merely to obtain a receipt. An incomplete fingerprint never certifies unchanged inputs.\n");
         let mut records = match latest_records(&directory, change) {
@@ -185,14 +189,24 @@ impl History {
 
 #[derive(Parser)]
 #[command(
-    name = "opsx-build check",
+    bin_name = "opsx-build check",
     about = "Run or conservatively reuse a check; read its JSON description from stdin"
 )]
 struct Args {
-    #[arg(long)]
-    repo: PathBuf,
-    #[arg(long)]
-    scope: uuid::Uuid,
+    /// Campaign checkout (required).
+    #[arg(long, global = true)]
+    repo: Option<PathBuf>,
+    /// Check scope supplied by the runner (required).
+    #[arg(long, global = true)]
+    scope: Option<uuid::Uuid>,
+    #[command(subcommand)]
+    action: Option<CheckAction>,
+}
+
+#[derive(Subcommand)]
+enum CheckAction {
+    /// Read the recorded outcome and log paths for one attempt.
+    Status { attempt_id: uuid::Uuid },
 }
 
 /// Kept separate from workflow/config parsing: a check never starts an agent.
@@ -203,28 +217,40 @@ pub fn run_cli() -> Result<Option<i32>> {
         return Ok(None);
     }
     let args = Args::parse_from(program.into_iter().chain(args));
+    let ui = TerminalUi::new(false, false, false);
+    let repo = args
+        .repo
+        .context("check requires --repo PATH")?
+        .canonicalize()?;
+    let scope = args.scope.context("check requires --scope UUID")?;
+    let directory = directory(&repo, scope, &ui)?;
+    if let Some(CheckAction::Status { attempt_id }) = args.action {
+        let path = directory.join(attempt_id.to_string()).join("result.json");
+        let bytes = match fs::read(&path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                bail!("unknown check attempt {attempt_id} in scope {scope}");
+            }
+            result => {
+                result.with_context(|| format!("reading check receipt {}", path.display()))?
+            }
+        };
+        let record: Record = serde_json::from_slice(&bytes)
+            .with_context(|| format!("unreadable check receipt {}", path.display()))?;
+        let mut status = record.summary();
+        status["attempt_id"] = serde_json::json!(attempt_id);
+        println!("{status}");
+        return Ok(Some(0));
+    }
     let spec: Spec =
         serde_json::from_reader(std::io::stdin()).context("invalid check JSON on stdin")?;
     install_interrupt_handler();
-    let ui = TerminalUi::new(false, false, false);
-    let repo = args.repo.canonicalize()?;
-    let directory = directory(&repo, args.scope, &ui)?;
     let context: Context = serde_json::from_slice(&fs::read(directory.join("context.json"))?)
         .context("check requires the current run's runner-managed context")?;
     if context.repositories.first() != Some(&repo) {
         bail!("check repository does not match the run context");
     }
     let record = run(&repo, &directory, &context, spec, &ui)?;
-    println!(
-        "{}",
-        serde_json::to_string(&serde_json::json!({
-            "outcome": record.outcome, "exit_code": record.exit_code,
-            "executed": record.reused_from.is_none(), "reused_from": record.reused_from,
-            "receipt": record.path, "stdout": record.stdout, "stderr": record.stderr,
-            "invalidation_reasons": record.invalidation_reasons,
-            "reuse_limitations": record.reuse_limitations,
-        }))?
-    );
+    println!("{}", record.summary());
     Ok(Some(if record.outcome == "passed" {
         0
     } else if INTERRUPTED.load(Ordering::Relaxed) != 0 {
@@ -302,12 +328,20 @@ struct Record {
     reuse_limitations: Vec<String>,
 }
 
+impl Record {
+    fn summary(&self) -> serde_json::Value {
+        serde_json::json!({
+            "outcome": self.outcome, "exit_code": self.exit_code,
+            "executed": self.reused_from.is_none(), "reused_from": self.reused_from,
+            "receipt": self.path, "stdout": self.stdout, "stderr": self.stderr,
+            "invalidation_reasons": self.invalidation_reasons,
+            "reuse_limitations": self.reuse_limitations,
+        })
+    }
+}
+
 fn directory<U: Ui>(repo: &Path, scope: uuid::Uuid, ui: &U) -> Result<PathBuf> {
-    let directory = metadata_dir(repo, ui)?
-        .join("checks")
-        .join(scope.to_string());
-    fs::create_dir_all(&directory)?;
-    Ok(directory)
+    Ok(metadata_path(repo, ui, "opsx-build/checks")?.join(scope.to_string()))
 }
 
 fn write_json(path: &Path, value: &impl Serialize) -> Result<()> {
@@ -626,7 +660,8 @@ fn run<U: Ui>(
     } else {
         reasons.push("no prior result for this check in this change/run".into());
     }
-    let attempt = directory.join(uuid::Uuid::new_v4().to_string());
+    let attempt_id = uuid::Uuid::new_v4();
+    let attempt = directory.join(attempt_id.to_string());
     fs::create_dir(&attempt)?;
     let mut record = Record {
         format_version: 1,
@@ -659,10 +694,10 @@ fn run<U: Ui>(
         record.log_hashes = prior.log_hashes;
         record.reused_from = Some(prior.reused_from.unwrap_or(prior.path));
         write_json(&record.path, &record)?;
+        announce_attempt(attempt_id);
         return Ok(record);
     }
-    write_json(&record.path, &record)?;
-    execute(&mut record)?;
+    execute(&mut record, attempt_id)?;
     if let Some(before) = &record.inputs
         && !capture(repo, context, &record.spec, ui).is_ok_and(|after| *before == after)
     {
@@ -914,7 +949,12 @@ fn log_hashes(repo: &Path, stdout: &Path, stderr: &Path) -> Result<(String, Stri
     Ok((fingerprint(repo, stdout)?, fingerprint(repo, stderr)?))
 }
 
-fn execute(record: &mut Record) -> Result<()> {
+fn announce_attempt(attempt_id: uuid::Uuid) {
+    // A background caller may close its launch-output pipe after reading the ID.
+    let _ = writeln!(std::io::stderr().lock(), "check_attempt_id={attempt_id}");
+}
+
+fn execute(record: &mut Record, attempt_id: uuid::Uuid) -> Result<()> {
     let mut command = Command::new("/bin/sh");
     command
         .args(["-c", &record.spec.command])
@@ -922,6 +962,8 @@ fn execute(record: &mut Record) -> Result<()> {
         .stdin(Stdio::null())
         .stdout(File::create(&record.stdout)?)
         .stderr(File::create(&record.stderr)?);
+    write_json(&record.path, record)?;
+    announce_attempt(attempt_id);
     configure_stream_process(&mut command);
     let started = Instant::now();
     let mut child = match command.spawn() {

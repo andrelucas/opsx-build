@@ -2,7 +2,7 @@
 #![cfg(unix)]
 use std::{
     fs,
-    io::Write,
+    io::{BufRead, BufReader, Write},
     os::unix::fs::PermissionsExt,
     path::PathBuf,
     process::{Command, Output, Stdio},
@@ -585,6 +585,93 @@ fn concurrent_identical_checks_are_serialized_and_reuse_the_completed_result() {
     assert_eq!(results[1]["executed"], false);
     assert_eq!(f.count(), 1);
     assert_eq!(Fixture::record(&results[1])["sequence"], 2);
+}
+
+#[test]
+fn status_tracks_the_exact_background_attempt_across_callers() {
+    let f = Fixture::new();
+    let launch = |key: &str| {
+        let mut spec = f.spec();
+        spec["key"] = key.into();
+        spec["runtime"] = "live".into();
+        spec["command"] = r#"echo "$CHECK_KEY ready"; while [ ! -f "build/$CHECK_KEY.exit" ]; do sleep 0.05; done; exit "$(cat "build/$CHECK_KEY.exit")""#.into();
+        let mut child = f.command().env("CHECK_KEY", key).spawn().unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(&serde_json::to_vec(&spec).unwrap())
+            .unwrap();
+        let stderr = BufReader::new(child.stderr.take().unwrap());
+        let id = stderr
+            .lines()
+            .map(Result::unwrap)
+            .find_map(|line| line.strip_prefix("check_attempt_id=").map(str::to_owned))
+            .expect("helper must announce the attempt before completion");
+        (child, uuid::Uuid::parse_str(&id).unwrap())
+    };
+    let status = |scope: uuid::Uuid, id: uuid::Uuid| {
+        Command::new(env!("CARGO_BIN_EXE_opsx-build"))
+            .args(["check", "status", &id.to_string(), "--repo"])
+            .arg(&f.repo)
+            .args(["--scope", &scope.to_string()])
+            .output()
+            .unwrap()
+    };
+    let query = |id| {
+        let output = status(f.scope, id);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let result = receipt(&output);
+        assert_eq!(result["attempt_id"], id.to_string());
+        result
+    };
+    let (first, first_id) = launch("first");
+    let (second, second_id) = launch("second");
+    assert_ne!(first_id, second_id);
+    for (key, id) in [("first", first_id), ("second", second_id)] {
+        let result = query(id);
+        assert_eq!(result["outcome"], "running");
+        assert_eq!(result["exit_code"], Value::Null);
+        let started = Instant::now();
+        while fs::read_to_string(result["stdout"].as_str().unwrap()).unwrap()
+            != format!("{key} ready\n")
+        {
+            assert!(started.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(std::path::Path::new(result["stderr"].as_str().unwrap()).is_file());
+    }
+
+    fs::write(f.repo.join("build/first.exit"), "7").unwrap();
+    let failed = first.wait_with_output().unwrap();
+    assert_eq!(failed.status.code(), Some(7));
+    let result = query(first_id);
+    assert_eq!(result["outcome"], "failed");
+    assert_eq!(result["exit_code"], 7);
+    assert_eq!(result["receipt"], receipt(&failed)["receipt"]);
+    assert_eq!(query(second_id)["outcome"], "running");
+
+    fs::write(f.repo.join("build/second.exit"), "0").unwrap();
+    let passed = second.wait_with_output().unwrap();
+    assert!(passed.status.success());
+    let result = query(second_id);
+    assert_eq!(result["outcome"], "passed");
+    assert_eq!(result["exit_code"], 0);
+    assert_eq!(result["stdout"], receipt(&passed)["stdout"]);
+    let other_scope = uuid::Uuid::new_v4();
+    for (scope, id) in [(f.scope, uuid::Uuid::new_v4()), (other_scope, second_id)] {
+        let output = status(scope, id);
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
+        assert!(
+            String::from_utf8_lossy(&output.stderr)
+                .contains(&format!("unknown check attempt {id}"))
+        );
+    }
 }
 
 #[test]

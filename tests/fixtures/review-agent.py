@@ -91,6 +91,11 @@ else:
 
 if mode == "review-checks" and count <= 4:
     helper = shlex.split(re.search(r"For checks you need to run, prefer (.+?) with one JSON object", prompt)[1])
+    if count == 3:  # Fresh session after resume, using the saved ID of the reused check.
+        attempt = (root / "saved-attempt").read_text()
+        observed = json.loads(subprocess.check_output([*helper, "status", attempt], text=True))
+        assert observed.pop("attempt_id") == attempt
+        assert observed == json.loads((root / "check-2.json").read_text())
     final = count >= 3 and Path("final-check.sh").exists()
     command = "sh final-check.sh" if final else "printf 'unit check\\n' >> " + shlex.quote(str(root / "unit-check-runs"))
     check = {"key": "final-check" if final else "unit-check", "command": command,
@@ -101,6 +106,9 @@ if mode == "review-checks" and count <= 4:
     checked = subprocess.run(helper, input=json.dumps(check), text=True, capture_output=True)
     if checked.returncode:
         raise RuntimeError(checked.stdout + checked.stderr)
+    if count == 2:
+        attempt = re.search(r"^check_attempt_id=(\S+)$", checked.stderr, re.MULTILINE)[1]
+        (root / "saved-attempt").write_text(attempt)
     (root / f"check-{count}.json").write_text(checked.stdout)
 
 output = {"opsx_status": status, "summary": summary}
