@@ -65,6 +65,8 @@ struct Context {
     repositories: Vec<PathBuf>,
     protected: Vec<PathBuf>,
     #[serde(default)]
+    final_commands: Vec<String>,
+    #[serde(default)]
     generation: u64,
 }
 
@@ -83,18 +85,27 @@ impl History {
         product: Option<&Path>,
         change: &str,
         stage: &str,
-        protected: Vec<PathBuf>,
+        contracts: Option<&crate::contracts::SuppliedContracts>,
         ui: &U,
     ) -> Result<String> {
         let directory = directory(repo, self.scope, ui)?;
         fs::create_dir_all(&directory)?;
+        let (protected_contracts, protected_tests) =
+            contracts.map(|c| c.paths()).unwrap_or_default();
         let context = Context {
             change: change.to_owned(),
             stage: stage.to_owned(),
             repositories: std::iter::once(repo.to_owned())
                 .chain(product.map(Path::to_owned))
                 .collect(),
-            protected,
+            protected: protected_contracts
+                .into_iter()
+                .chain(protected_tests)
+                .collect(),
+            final_commands: contracts
+                .and_then(|c| c.acceptance.as_ref())
+                .map(|gate| gate.commands.clone())
+                .unwrap_or_default(),
             generation: self.generation,
         };
         write_json(&directory.join("context.json"), &context)?;
@@ -119,7 +130,17 @@ impl History {
         let mut text = format!(
             "\n\nRECORDED EXECUTION EVIDENCE\nFor checks you need to run, prefer {helper} check {location} with one JSON object on stdin (not a product file). Example:\n{example}\n",
         );
-        text.push_str("Choose checks by coverage within this stage. Inspect what the required project gate actually runs. Do not run a standalone full suite and then a gate that already includes that suite on unchanged inputs. Use focused tests while developing, then one encompassing gate for final validation in this stage; add checks only for uncovered requirements, changed inputs, failures or an explicit fresh-check policy. Independent Verify still reviews the work and runs required fresh checks in its own stage; an Apply pass does not replace that review or those executions. The runner's final acceptance remains a separate execution even if the same gate passed earlier.\n");
+        if context.final_commands.is_empty() {
+            text.push_str("Choose checks by coverage within this stage. Inspect what the required project gate actually runs. Do not run a standalone full suite and then a gate that already includes that suite on unchanged inputs. Use focused tests while developing, then one encompassing gate for final validation in this stage; add checks only for uncovered requirements, changed inputs, failures or an explicit fresh-check policy. Independent Verify still reviews the work and runs required fresh checks in its own stage; an Apply pass does not replace that review or those executions. The runner's final acceptance remains a separate execution even if the same gate passed earlier.\n");
+        } else {
+            text.push_str("Review existing evidence against the current candidate. Run a focused check when it answers a specific unresolved question. Leave registered final commands to the final acceptance runner, including after a repair. Project Verify can return VERIFIED when the evidence shows the candidate is ready for final acceptance.\n");
+            if matches!(stage, "Archive" | "Completion commit") {
+                text.push_str(&format!(
+                    "Runner-owned final commands:\n- {}\n",
+                    context.final_commands.join("\n- ")
+                ));
+            }
+        }
         text.push_str("The helper executes /bin/sh -c, retains actual stdout/stderr and exit status under private Git metadata, and returns a JSON receipt with evidence paths. Keep secrets out of commands and logs. Use a stable key for the same check within this change. It may reuse only the latest successful receipt with identical execution inputs and intact logs; a failure never falls back to an older pass. Do not claim reused execution ran in this stage.\nAll tracked and non-ignored files in both repositories are inputs by default, including shared helpers, tests, build/dependency configuration and governing requirements. List ignored/external dependencies and fixtures in additional_inputs (paths relative to cwd or absolute), and all executable tools in tools. The helper fingerprints executable bytes; this does not discover transitive dependencies, libraries, services or toolchains. Use runtime unknown unless you establish that this complete execution boundary and runtime premises are stable; live services, clocks, native/system qualification or unknown impact require fresh execution (runtime live or unknown). Explain the premise in runtime_reason.\nFor an individual evidence-only file that the command does not consume, review_only may contain {\"path\":\"absolute/file/path\",\"reason\":\"why this command does not consume it\"}. Establish that boundary before declaring it. No directory/glob or blanket documentation exclusions; protected inputs cannot be excluded. These declarations are diagnostic claims for independent review, not coverage or acceptance waivers. An affected/shared input, missing dependency/tool identity, new failing evidence or an explicit fresh-check requirement requires execution; use runtime unknown to force it. Review source conditions, test adequacy and declared boundaries independently. Missing receipts do not fabricate failures or require unrelated checks. The runner's final acceptance commands, order and timeouts are unchanged and always independent of this cache.\n");
         text.push_str(&format!("Launch long-running checks through the helper. Save the check_attempt_id=<UUID> from its launch stderr in your handoff. After a tool wait expires or a session resumes, use the saved ID with {helper} check status \"$attempt_id\" {location}. Read the returned stdout and stderr log paths for progress. Use outcome and exit_code for completion. If the helper exits with the receipt still marked running, report that its final outcome is unknown. Do not start a pgrep or ps | grep watcher or relaunch a check to discover its result. For a command run outside the helper, retain the original harness task handle and collect its exit status.\n"));
         text.push_str("Preserve the check's own exit status; do not hide failures behind a pipeline or trailing echo/tail. If the helper is unavailable or unsuitable for the required interface/sandbox, run the required check normally with existing permissions and report its actual outcome and limitations. No reusable receipt is claimed for that execution.\n");
@@ -523,6 +544,16 @@ fn validate(repo: &Path, context: &Context, spec: &mut Spec) -> Result<()> {
         || spec.runtime_reason.trim().is_empty()
     {
         bail!("check requires a key, command, positive timeout and runtime_reason");
+    }
+    if context
+        .final_commands
+        .iter()
+        .any(|command| command.trim() == spec.command.trim())
+    {
+        bail!(
+            "command reserved for final acceptance: {}; inspect the existing evidence or run a focused check",
+            spec.command.trim()
+        );
     }
     spec.cwd = repo
         .join(&spec.cwd)

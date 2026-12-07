@@ -762,7 +762,29 @@ fn advance_checks_changed_contracts_before_dispatching_delivery() {
 #[test]
 fn rebuild_keeps_multiple_slices_planning_review_and_final_integration_review() {
     let f = Fixture::new();
-    let output = f.execute("rebuild");
+    let repo = f.root.join("repo");
+    let gate = repo.join("acceptance.sh");
+    let original = fs::read_to_string(&gate).unwrap();
+    let trace = r#"python3 -c 'import json, sys
+with open(".git/opsx-build/last-run.json") as state:
+    print(json.load(state)["stage"], sys.argv[1])'"#;
+    fs::write(
+        &gate,
+        format!("{trace} \"${{1:-correctness}}\" >> .git/executions\n[ \"$1\" != focused ] || exit 0\n{original}"),
+    )
+    .unwrap();
+    fs::write(
+        repo.join("benchmark.sh"),
+        format!("{trace} benchmark >> .git/executions\n"),
+    )
+    .unwrap();
+    let output = f.execute_with(
+        "rebuild",
+        &[
+            "--acceptance-file=benchmark.sh",
+            "--acceptance-command=sh benchmark.sh",
+        ],
+    );
     Fixture::success(&output);
     let progress = String::from_utf8_lossy(&output.stderr);
     assert!(progress.contains("[1/2] Verify"), "{progress}");
@@ -789,6 +811,10 @@ fn rebuild_keeps_multiple_slices_planning_review_and_final_integration_review() 
             .any(|c| c["change"] == "9999-project-acceptance" && c["stage"] == "verify")
     );
     assert!(f.root.join("repo/.git/early-startup").is_file());
+    assert_eq!(
+        fs::read_to_string(repo.join(".git/executions")).unwrap(),
+        "verify focused\nverify focused\nacceptance benchmark\nacceptance correctness\n"
+    );
 }
 
 #[test]

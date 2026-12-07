@@ -945,7 +945,7 @@ fn independently_closed_findings_allow_productive_repairs_and_still_require_the_
 }
 
 #[test]
-fn check_receipts_survive_resume_in_both_modes_and_cannot_waive_the_same_final_command() {
+fn focused_check_receipts_survive_resume_and_final_acceptance_runs_its_own_command() {
     for ordinary in [false, true] {
         let f = Fixture::new();
         f.review_workflow(ordinary);
@@ -988,9 +988,11 @@ fn check_receipts_survive_resume_in_both_modes_and_cannot_waive_the_same_final_c
             assert!(prompt.contains("RECORDED EXECUTION EVIDENCE"));
             assert!(prompt.contains("check_attempt_id=<UUID>"));
             assert!(prompt.contains("check status "));
-            assert!(prompt.contains("Do not run a standalone full suite"));
-            assert!(prompt.contains("Independent Verify still reviews the work"));
-            assert!(prompt.contains("required fresh checks in its own stage"));
+            if ordinary {
+                assert!(prompt.contains("required fresh checks in its own stage"));
+            } else {
+                assert!(prompt.contains("ready for final acceptance"));
+            }
             assert!(prompt.contains("Execution boundary (diagnostic claim)"));
             assert!(prompt.contains("Receipt:"));
             if ordinary && count == 2 {
@@ -1006,11 +1008,9 @@ fn check_receipts_survive_resume_in_both_modes_and_cannot_waive_the_same_final_c
                 2
             );
         } else {
-            // The exact command already passed via the helper and was reused by
-            // Verify. Independent final acceptance must execute it once more.
             assert_eq!(
                 fs::read_to_string(f.root.join("repo/.git/gate-runs")).unwrap(),
-                "final gate\nfinal gate\n"
+                "final gate\n"
             );
             let reports = f.acceptance_reports();
             assert_eq!(reports.len(), 1);

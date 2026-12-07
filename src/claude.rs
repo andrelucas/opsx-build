@@ -220,6 +220,40 @@ pub struct ClaudeLauncher {
 }
 
 impl ClaudeLauncher {
+    pub fn reserve_final_commands(&mut self, commands: &[String]) {
+        // Claude parses Bash permissions as patterns. Only pass literal commands
+        // we can represent exactly, so a final gate never denies a focused sibling.
+        let rules: Vec<_> = commands
+            .iter()
+            .map(|command| command.trim())
+            .filter(|command| {
+                !command.is_empty()
+                    && command
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b" /._-+=@".contains(&b))
+            })
+            .map(|command| format!("Bash({command})"))
+            .collect();
+        if rules.is_empty() {
+            return;
+        }
+        if let Some(i) = self.prefix_args.iter().rposition(|arg| {
+            matches!(
+                arg.split('=').next(),
+                Some("--disallowedTools" | "--disallowed-tools")
+            )
+        }) {
+            if let Some((option, existing)) = self.prefix_args[i].clone().split_once('=') {
+                self.prefix_args
+                    .splice(i..=i, [option.to_owned(), existing.to_owned()]);
+            }
+            self.prefix_args.splice(i + 1..i + 1, rules);
+        } else {
+            self.prefix_args.push("--disallowedTools".to_owned());
+            self.prefix_args.extend(rules);
+        }
+    }
+
     pub fn parse(
         command: &str,
         model: Option<String>,
@@ -1967,7 +2001,7 @@ pub fn stage_prompt(command: &str, subject: &str, protocol: StageProtocol) -> St
     let model_confusions = model_confusion_guidance();
     let test_execution_policy = match protocol {
         StageProtocol::Worker | StageProtocol::Verify | StageProtocol::TerminalReview => {
-            "\n\nPROJECT TEST EXECUTION POLICY\n\nWhen the coding-agent runtime's sandbox prevents a required project build or test from running, use the runtime's narrowest available permission override to rerun only the affected command. Use only permission controls actually provided by this runtime. Do not invent tool names, flags, or permission overrides from another backend. If no permitted native override is available, report the execution-environment blocker and the exact command that still needs to run. Treat a sandbox denial as an execution-environment limitation, not a product defect. Do not rewrite production code or tests to accommodate the agent sandbox, add sandbox-specific behavior, substitute synthetic or weaker coverage for the required test, skip the gate, or mark it complete without a real run. The sandbox escape is for the minimum required project build or test command, not unrelated activity. No stage may report success while tests required by that phase remain unexecuted. A worker must not return READY in that state; verification must not return VERIFIED; terminal acceptance review must not return READY. Report the appropriate correctable-failure status with the missing validation when applicable."
+            "\n\nPROJECT TEST EXECUTION POLICY\n\nWhen the coding-agent runtime's sandbox prevents a required project build or test from running, use the runtime's narrowest available permission override to rerun only the affected command. Use only permission controls actually provided by this runtime. Do not invent tool names, flags, or permission overrides from another backend. If no permitted native override is available, report the execution-environment blocker and the exact command that still needs to run. Treat a sandbox denial as an execution-environment limitation, not a product defect. Do not rewrite production code or tests to accommodate the agent sandbox, add sandbox-specific behavior, substitute synthetic or weaker coverage for the required test, skip the gate, or mark it complete without a real run. The sandbox escape is for the minimum required project build or test command, not unrelated activity. Registered final commands belong to the final acceptance phase exclusively. No stage may report success while tests required by that phase remain unexecuted. A worker must not return READY in that state; verification must not return VERIFIED; terminal acceptance review must not return READY. Report the appropriate correctable-failure status with the missing validation when applicable."
         }
         StageProtocol::Ready
         | StageProtocol::Preflight
@@ -2237,6 +2271,34 @@ mod tests {
         assert_eq!(launcher.program, "/Applications/oMLX Preview.app/omlx");
         assert_eq!(launcher.prefix_args, ["launch", "claude code"]);
         assert!(ClaudeLauncher::parse("omlx 'unterminated", None, None, None, None, None).is_err());
+    }
+
+    #[test]
+    fn final_gate_denials_preserve_configured_rules_and_do_not_expand_shell_patterns() {
+        for option in ["--disallowedTools Read", "--disallowed-tools=Read"] {
+            let mut launcher = ClaudeLauncher::parse(
+                &format!("claude {option} --verbose"),
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            launcher.reserve_final_commands(&[
+                "python3 acceptance/check.py final".into(),
+                "sh acceptance/*.sh".into(),
+                "make test && make benchmark".into(),
+            ]);
+            assert_eq!(
+                &launcher.prefix_args[1..],
+                [
+                    "Bash(python3 acceptance/check.py final)",
+                    "Read",
+                    "--verbose"
+                ]
+            );
+        }
     }
 
     #[test]

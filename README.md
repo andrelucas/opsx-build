@@ -370,10 +370,11 @@ directory. Output redirected by the check into its own files remains there;
 the runner displays only what the command writes to stdout and stderr.
 
 The runner executes the gate after successful Verify on the terminal `9999`
-slice, or on a standalone change without an agenda, before Archive. It does not
-run final checks during bootstrap or intermediate slices. A failing check goes
-to Repair, with its actual exit status and a bounded output excerpt; the same
-gate must pass afterward. Repair attempts use the configured verification repair
+slice, or on a standalone change without an agenda, before Archive. Slice and
+project Verify can approve readiness from current evidence and use focused
+checks for specific questions. Only final acceptance runs the registered gates.
+A failing check goes to Repair with its actual exit status and a bounded output
+excerpt. The same gate must pass afterward. Repair attempts use the configured verification repair
 limit; exhaustion stops with work preserved. An early DONE also requires the
 gate to pass. If there is no active change to repair, failure stops for maintainer
 review instead of accepting DONE.
@@ -1160,12 +1161,20 @@ and evidence paths. A reused receipt points to the original execution; it never
 claims that the current stage reran the command. This works in both standard and
 supplied-contract modes and requires no new campaign input or obligation format.
 
-Within each stage, agents inspect the coverage of the required project gate and
-avoid running a standalone full suite followed by a gate containing that same
-suite on unchanged inputs. Focused development tests remain useful; extra checks
-are warranted for missing coverage, changed inputs, failures or explicit policy.
-Independent Verify still reviews the work and performs its required fresh checks.
-The runner's final acceptance remains a separate execution.
+Commands registered with `--acceptance-command` belong to the final acceptance
+runner. Slice and project Verify review the current candidate using source,
+delivery evidence and check receipts. Either can run a focused check to answer
+an unresolved question. Project Verify can return `VERIFIED` with the registered
+commands still pending. The runner then executes them in order, once on a
+successful pass. A final acceptance failure follows the usual Repair, independent
+Verify and final acceptance retry path.
+
+Campaign maintainers can document focused invocations in the brief and register
+the final invocations separately, even when they use the same script. The scoped
+`opsx-build check` helper rejects registered command strings in agent stages.
+Claude also receives exact Bash deny rules for simple command lines. Across
+backends the instructions reserve direct, wrapped and delegated runs for the
+runner. Campaigns without registered commands retain their usual stage checks.
 
 Agents receive a preserved matching-version helper command:
 `opsx-build check --repo PATH --scope UUID`. It reads one JSON object on stdin:

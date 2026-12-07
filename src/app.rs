@@ -120,6 +120,14 @@ pub(crate) enum AgentLauncher {
 }
 
 impl AgentLauncher {
+    fn with_reserved_final_commands(&self, commands: &[String]) -> Self {
+        let mut launcher = self.clone();
+        if let Self::Claude(claude) = &mut launcher {
+            claude.reserve_final_commands(commands);
+        }
+        launcher
+    }
+
     pub(crate) fn from_connection(
         connection: &AgentConnection,
         harness_sandbox: bool,
@@ -1593,6 +1601,15 @@ impl<U: Ui> App<U> {
         };
         let mut guard = state.operating.as_ref().unwrap().open(revision)?;
         guard.configure_timeout_classifier(self.cli.timeout_classifier, frontier_launcher)?;
+        let final_commands = state
+            .contracts
+            .as_ref()
+            .and_then(|c| c.acceptance.as_ref())
+            .map_or(&[][..], |gate| gate.commands.as_slice());
+        let launcher = &launcher.with_reserved_final_commands(final_commands);
+        let frontier =
+            frontier_launcher.map(|agent| agent.with_reserved_final_commands(final_commands));
+        let frontier_launcher = frontier.as_ref();
         let guard = Arc::new(guard);
         self.ui.set_operating_policy(guard.clone())?;
         state.checks.ensure(repo, &self.ui)?;
@@ -3092,7 +3109,7 @@ impl<U: Ui> App<U> {
             )
         } else if frontier_terminal {
             format!(
-                "{change}\n\nImplement or continue implementing this terminal whole-project acceptance change completely. This is frontier-owned work: exercise the real acceptance criteria against the delivered project, preserve correct partial work, and replace incorrect task-owned work where necessary. Run the required project checks, using narrowly scoped sandbox escape when the checks genuinely require facilities unavailable inside the sandbox. Do not archive the change. Report TOO_LARGE only if the terminal acceptance work cannot safely be completed even by the frontier model; do not subdivide merely because it would be too large for the worker model."
+                "{change}\n\nImplement or continue implementing this terminal whole-project acceptance change completely. This is frontier-owned work: exercise the real acceptance criteria against the delivered project, preserve correct partial work, and replace incorrect task-owned work where necessary. Run the project checks owned by this stage, using narrowly scoped sandbox escape when the checks genuinely require facilities unavailable inside the sandbox. Do not archive the change. Report TOO_LARGE only if the terminal acceptance work cannot safely be completed even by the frontier model; do not subdivide merely because it would be too large for the worker model."
             )
         } else {
             format!(
@@ -3154,7 +3171,7 @@ impl<U: Ui> App<U> {
             verification::capture(repo, state.product_repo.as_deref(), &self.ui);
         let verify_subject = if supplied::direct(state) && !state.bootstrap {
             format!(
-                "{change}\n\nIndependently review the complete supplied project goal against the current introduction, original requirements, assignments, implementation and collected delivery evidence. Check integration and gaps without automatically repeating completed reviews or tests. Required delivery reports must be complete. Report concrete defects together as RETRY, or authoritative contradictions as BLOCKED. Missing terminal OpenSpec documents are intentional: do not create them, repair code, or archive anything. Return VERIFIED only when the delivered project meets its required scope. The runner then executes the exact final commands independently."
+                "{change}\n\nIndependently review the complete supplied project goal against the current introduction, original requirements, assignments, implementation and collected delivery evidence. Check integration and gaps without automatically repeating completed reviews or tests. Required delivery reports must be complete. Report concrete defects together as RETRY, or authoritative contradictions as BLOCKED. Missing terminal OpenSpec documents are intentional: do not create them, repair code, or archive anything. Return VERIFIED when the evidence establishes that the candidate is ready for final acceptance. The runner then executes the registered final commands."
             )
         } else if state.bootstrap && has_assignments(state) {
             format!("{change}\n\n{ASSIGNMENT_VERIFY_CONTEXT}")
@@ -3494,7 +3511,7 @@ impl<U: Ui> App<U> {
             )
         } else if frontier_terminal {
             format!(
-                "{change}\n\nRepair or continue repairing the terminal whole-project acceptance work. This is frontier-owned work. Synchronize affected generated agenda entries, OpenSpec artifacts, implementation, and tests with the supplied contracts and component scope. Preserve correct partial work and maintainer-owned conformance expectations; do not change the inputs to excuse incorrect output. Run the real acceptance checks. Use narrowly scoped sandbox escape when required checks genuinely cannot run inside the sandbox. Report TOO_LARGE only if the work cannot safely be completed even by the frontier model.\n\nVerifier context:\n{finding}"
+                "{change}\n\nRepair or continue repairing the terminal whole-project acceptance work. This is frontier-owned work. Synchronize affected generated agenda entries, OpenSpec artifacts, implementation, and tests with the supplied contracts and component scope. Preserve correct partial work and maintainer-owned conformance expectations; do not change the inputs to excuse incorrect output. Run the real acceptance checks owned by this stage. Leave any registered final commands to the runner. Use narrowly scoped sandbox escape when required checks genuinely cannot run inside the sandbox. Report TOO_LARGE only if the work cannot safely be completed even by the frontier model.\n\nVerifier context:\n{finding}"
             )
         } else {
             format!(
@@ -3566,20 +3583,12 @@ impl<U: Ui> App<U> {
     }
 
     fn check_guidance(&self, repo: &Path, state: &RunState, stage: &str) -> Result<String> {
-        let protected = state
-            .contracts
-            .as_ref()
-            .map(|contracts| {
-                let (contracts, acceptance) = contracts.paths();
-                contracts.into_iter().chain(acceptance).collect()
-            })
-            .unwrap_or_default();
         state.checks.guidance(
             repo,
             state.product_repo.as_deref(),
             &require_change(state)?,
             stage,
-            protected,
+            state.contracts.as_ref(),
             &self.ui,
         )
     }
@@ -4746,7 +4755,7 @@ fn terminal_review_prompt(
         )
     };
     format!(
-        "{worker_capacity}\n\nAct as the frontier architect's independent whole-project acceptance reviewer before the terminal agenda slice. Re-read the complete goal in `openspec/config.yaml` and its declared required contracts and component scope, then compare the ordered agenda and its README, the unchanged terminal gate `{path}`, canonical and archived OpenSpec evidence, existing implementation, and real tests. Use targeted inspection and run relevant existing end-to-end checks where practical. Judge the generated agenda and delivered behaviour against those supplied inputs; a dependency contract does not assign its implementation to this component. Determine whether every material in-scope project goal is implemented and the repository is ready for the terminal acceptance change. Do not create or modify any OpenSpec change and do not implement product code.{failure}\n\nIf the project is ready, leave the repository, index, working tree, and Git history exactly unchanged and return READY.\n\n{remediation}\n\n--- BEGIN TERMINAL ACCEPTANCE SLICE ---\n{content}\n--- END TERMINAL ACCEPTANCE SLICE ---",
+        "{worker_capacity}\n\nAct as the frontier architect's independent whole-project acceptance reviewer before the terminal agenda slice. Re-read the complete goal in `openspec/config.yaml` and its declared required contracts and component scope, then compare the ordered agenda and its README, the unchanged terminal gate `{path}`, canonical and archived OpenSpec evidence, existing implementation, and real tests. Use targeted inspection and run relevant existing end-to-end checks where practical. Leave any registered final commands to the runner. Judge the generated agenda and delivered behaviour against those supplied inputs; a dependency contract does not assign its implementation to this component. Determine whether every material in-scope project goal is implemented and the repository is ready for the terminal acceptance change. Do not create or modify any OpenSpec change and do not implement product code.{failure}\n\nIf the project is ready, leave the repository, index, working tree, and Git history exactly unchanged and return READY.\n\n{remediation}\n\n--- BEGIN TERMINAL ACCEPTANCE SLICE ---\n{content}\n--- END TERMINAL ACCEPTANCE SLICE ---",
         path = assignment.path,
         content = assignment.content.trim(),
     )

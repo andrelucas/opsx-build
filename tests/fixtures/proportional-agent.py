@@ -188,6 +188,19 @@ elif stage in ("apply", "repair"):
 elif stage == "verify":
     if not state["bootstrap"]:
         assert Path("DELIVERY.md").is_file(), "The required delivery report was not implemented"
+        if mode == "rebuild" and Path("benchmark.sh").exists():
+            helper = shlex.split(re.search(r"For checks you need to run, prefer (.+?) with one JSON object", prompt)[1])
+            check = dict(key="review-question", cwd=".", tools=["sh"], runtime="live",
+                         runtime_reason="Inspect this candidate", timeout_seconds=5)
+            for command in state["contracts"]["acceptance"]["commands"]:
+                assert command in prompt
+                assert f"Bash({command})" in sys.argv
+                denied = subprocess.run(helper, input=json.dumps(dict(check, command=command)), text=True, capture_output=True)
+                assert denied.returncode and "reserved for final acceptance" in denied.stderr, denied
+            if name == "9999-project-acceptance":
+                assert "ready for final acceptance" in prompt and "verify focused" in Path(".git/executions").read_text()
+            else:
+                subprocess.run(helper, input=json.dumps(dict(check, command="sh acceptance.sh focused")), text=True, check=True, capture_output=True)
     result["opsx_status"] = "VERIFIED"
     result["review"] = {"findings": [], "areas": [{"id": "complete-owned-scope", "sources": ["contract.md#OWN-01"], "paths": ["program.py", "DELIVERY.md"], "status": "reviewed", "limitations": "Deterministic orchestration fixture"}]}
     if mode in ("cross-scope-finding", "omitted-rejected-blocker") and name == "9999-project-acceptance":

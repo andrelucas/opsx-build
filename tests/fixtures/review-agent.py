@@ -96,10 +96,9 @@ if mode == "review-checks" and count <= 4:
         observed = json.loads(subprocess.check_output([*helper, "status", attempt], text=True))
         assert observed.pop("attempt_id") == attempt
         assert observed == json.loads((root / "check-2.json").read_text())
-    final = count >= 3 and Path("final-check.sh").exists()
-    command = "sh final-check.sh" if final else "printf 'unit check\\n' >> " + shlex.quote(str(root / "unit-check-runs"))
-    check = {"key": "final-check" if final else "unit-check", "command": command,
-             "cwd": str(Path.cwd()), "tools": ["sh", "cat"] if final else ["sh"], "additional_inputs": [],
+    command = "printf 'unit check\\n' >> " + shlex.quote(str(root / "unit-check-runs"))
+    check = {"key": "unit-check", "command": command,
+             "cwd": str(Path.cwd()), "tools": ["sh"], "additional_inputs": [],
              "review_only": [], "runtime": "stable",
              "runtime_reason": "Deterministic fixture without external or clock dependencies",
              "timeout_seconds": 2}
