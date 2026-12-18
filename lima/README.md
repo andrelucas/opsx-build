@@ -8,9 +8,9 @@ storage live on the VM disk.
 `lima.yaml` describes the VM. `guest/mise.toml` describes its tools and Ubuntu
 packages. The short scripts install Lima, prepare the base, and build opsx-build
 from a supplied source archive. Most base tools follow latest or stable releases.
-The Sirocco profile adds PD and TiKV 8.5.8 and selects the exact Go, Buf and
-generator versions required by Sirocco's checks. Installed tools are retained
-in the prepared images.
+The Sirocco profile adds Peira, kapp, PD and TiKV 8.5.8. It selects the exact
+Go, Buf and generator versions required by Sirocco's checks. Installed tools
+are retained in the prepared images.
 The base bootstrap installs the TLAPS Linux bottle from
 `andrelucas/tlapm/tlapm`. Snapshots and clones reuse the installed proof
 manager and its bundled provers.
@@ -47,7 +47,11 @@ Podman and Kubernetes stores are not used by the guest.
 ## Prepare a Sirocco builder
 
 From `~/campaign-builder` on Ludwig, derive a builder from the stopped base.
-The Sirocco profile uses Linux x86_64 PD and TiKV binaries.
+The Sirocco profile installs Peira from its Go module and verifies the Linux
+x86_64 kapp release against the SHA-256 in the profile. Both commands are on
+`PATH` in new clones. Their versions follow Sirocco's
+`integration/adapter_completion/fixture-tools.json`. The campaign supplies
+its own Kubernetes context and kubeconfig.
 
 ```sh
 bash prepare-profile.sh campaign-base profiles/sirocco.toml campaign-sirocco

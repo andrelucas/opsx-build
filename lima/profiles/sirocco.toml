@@ -5,6 +5,15 @@ buf = "1.73.0"
 protoc-gen-go = "1.36.12"
 protoc-gen-go-grpc = "1.6.2"
 
+# Match Sirocco's integration/adapter_completion/fixture-tools.json.
+"go:github.com/andrelucas/peira" = "v0.0.0-20261212090635-dde68a938cbc"
+
+[tools."http:kapp"]
+version = "0.66.3"
+url = "https://github.com/carvel-dev/kapp/releases/download/v0.66.3/kapp-linux-amd64"
+checksum = "sha256:b115e720875b6cb660922bfc7b5f29cc63a70e2847b457d0c8c7dc435130d1eb"
+bin = "kapp"
+
 [tools."http:pd"]
 version = "8.5.8"
 url = "https://tiup-mirrors.pingcap.com/pd-v8.5.8-linux-amd64.tar.gz"
