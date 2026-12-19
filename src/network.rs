@@ -1,18 +1,23 @@
-//! Maintainer-declared network requirements, checked in the runner's own network context.
+//! Maintainer-declared readiness checks, run in the campaign's execution environment.
 use std::{
     collections::{BTreeMap, BTreeSet},
     env, fs,
-    io::ErrorKind,
+    io::{ErrorKind, Read},
     path::Path,
-    process::Command,
+    process::{Command, Stdio},
+    sync::mpsc,
+    thread,
     time::Duration,
 };
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use url::Url;
 
-use crate::{process::probe_output, ui::Ui};
+use crate::{
+    process::{configure_stream_process, kill_stream_process, probe_output, wait_for_probe},
+    ui::Ui,
+};
 
 pub const FILE_NAME: &str = "opsx-build.network.toml";
 
@@ -20,6 +25,79 @@ pub const FILE_NAME: &str = "opsx-build.network.toml";
 #[serde(default, deny_unknown_fields)]
 pub struct Requirements {
     pub http_hosts: BTreeMap<String, BTreeSet<String>>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    checks: BTreeMap<String, CommandCheck>,
+}
+
+#[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct CommandCheck {
+    command: Vec<String>,
+    #[serde(default)]
+    http_hosts: BTreeSet<String>,
+    #[serde(default = "default_timeout")]
+    timeout_seconds: u64,
+}
+
+fn default_timeout() -> u64 {
+    10
+}
+
+impl CommandCheck {
+    fn run(&self, repo: &Path) -> Result<()> {
+        let mut command = Command::new(&self.command[0]);
+        configure_stream_process(&mut command);
+        let mut child = command
+            .args(&self.command[1..])
+            .current_dir(repo)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .with_context(|| format!("starting {:?}", self.command[0]))?;
+        let stdout = capture_tail(child.stdout.take().unwrap());
+        let stderr = capture_tail(child.stderr.take().unwrap());
+        let status = wait_for_probe(&mut child, Duration::from_secs(self.timeout_seconds))?;
+        if status.is_some() {
+            // A readiness command must not leave background jobs in the campaign.
+            kill_stream_process(&mut child)?;
+        }
+        let reason = match status {
+            Some(status) if status.success() => return Ok(()),
+            Some(status) => status.to_string(),
+            None => format!("timed out after {}s", self.timeout_seconds),
+        };
+        let mut message = format!("{:?} {reason}", self.command[0]);
+        for (label, stream) in [("stdout", stdout), ("stderr", stderr)] {
+            // A detached descendant may still hold a pipe open.
+            if let Ok(text) = stream.recv_timeout(Duration::from_millis(250))
+                && !text.trim().is_empty()
+            {
+                message.push_str(&format!("\n{label} (tail):\n{}", text.trim()));
+            }
+        }
+        bail!("{message}")
+    }
+}
+
+// Drain both streams concurrently, even when a tool emits a long line without a newline.
+fn capture_tail(mut pipe: impl Read + Send + 'static) -> mpsc::Receiver<String> {
+    let (sender, receiver) = mpsc::channel();
+    thread::spawn(move || {
+        let mut buf = [0; 4096];
+        let mut tail = Vec::new();
+        while let Ok(n) = pipe.read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+            tail.extend_from_slice(&buf[..n]);
+            tail.drain(..tail.len().saturating_sub(buf.len()));
+        }
+        let mut text = String::from_utf8_lossy(&tail).into_owned();
+        text.retain(|c| !c.is_control() || matches!(c, '\n' | '\t'));
+        let _ = sender.send(text);
+    });
+    receiver
 }
 
 impl Requirements {
@@ -49,11 +127,35 @@ impl Requirements {
                 })
                 .collect::<Result<_>>()?;
         }
+        for (name, check) in &req.checks {
+            ensure!(
+                !name.trim().is_empty() && !name.chars().any(char::is_control),
+                "invalid readiness check name"
+            );
+            ensure!(
+                check.command.first().is_some_and(|s| !s.trim().is_empty())
+                    && !check.command.iter().any(|s| s.contains('\0')),
+                "readiness check {name} needs a command array starting with an executable"
+            );
+            ensure!(
+                (1..=60).contains(&check.timeout_seconds),
+                "readiness check {name} timeout_seconds must be between 1 and 60"
+            );
+            for host in &check.http_hosts {
+                ensure!(
+                    endpoint(&format!("https://{host}/"))
+                        .is_ok_and(|url| url.host_str() == Some(host.as_str())),
+                    "invalid HTTP host {host:?} for readiness check {name}"
+                );
+                // Lima grants the union of host keys. Only explicit URLs trigger GETs.
+                req.http_hosts.entry(host.clone()).or_default();
+            }
+        }
         Ok(req)
     }
 
     pub fn is_empty(&self) -> bool {
-        self.http_hosts.is_empty()
+        self.http_hosts.is_empty() && self.checks.is_empty()
     }
 }
 
@@ -134,6 +236,17 @@ pub(crate) fn preflight(repo: &Path, ui: &dyn Ui, dry_run: bool) -> Result<bool>
                 status.starts_with('2'),
                 "network preflight failed for {url}: HTTP {status} (expected 2xx)"
             );
+        }
+    }
+    for (name, check) in &req.checks {
+        ui.info(&format!(
+            "Readiness check · {name} ({}s timeout)",
+            check.timeout_seconds
+        ));
+        if !dry_run {
+            check
+                .run(repo)
+                .with_context(|| format!("readiness check {name} failed"))?;
         }
     }
     if !dry_run {

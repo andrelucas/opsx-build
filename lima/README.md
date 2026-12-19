@@ -184,13 +184,20 @@ replaces an earlier preflight report in the host checkout.
 ### Campaign network access
 
 Edit `opsx-build.network.toml` at the Git root of the **original host checkout**.
-For a Kubernetes API, use its address as the quoted key and its readiness URL
-as the value. Substitute your cluster's address and port in this example.
+For a Kubernetes API, let `kubectl` use the campaign's kubeconfig, including
+its private CA and credentials. Replace the example IP with the hostname or
+IP in the kubeconfig's server URL, without the scheme, port or path.
 
 ```toml
-[http_hosts]
-"192.0.2.45" = ["https://192.0.2.45:6443/readyz"]
+[checks.kubernetes]
+command = ["kubectl", "--kubeconfig=.tools/cluster/kubeconfig", "get", "--raw=/readyz"]
+http_hosts = ["192.0.2.45"]
 ```
+
+Make sure the kubeconfig is available at that path in the clone. Keep
+credentials out of the manifest. Remove any corresponding URL entry from
+`[http_hosts]` to avoid a separate curl check. The command verifies TLS
+using the kubeconfig without installing the cluster CA in Ubuntu.
 
 `lima prepare` picks up the file when creating a clone. For an existing
 paused campaign, run these commands from the host checkout after adding,
@@ -203,14 +210,17 @@ opsx-build lima run -- preflight
 
 Sync updates the clone's copy of the host declaration in
 `/etc/opsx-build/campaign-network.json`. The guest wrapper grants nono proxied
-HTTP(S) access to each declared host. Preflight checks the exact URL inside
-that policy and leaves the campaign paused. Existing installations need the
-updated host launcher, guest binary and guest wrapper.
+HTTP(S) access to each declared host. Preflight runs in the guest from the
+campaign root under mise and nono and leaves the campaign paused. Guest-only
+changes to commands, timeouts or hosts are rejected before any probe runs.
+Command checks require updated host and guest binaries. The existing
+network-aware wrapper works unchanged.
 [Campaign network file format](../README.md#campaign-network-requirements)
 
-#### When the service uses a private CA
+#### When a URL check uses a private CA
 
-If curl reports `unable to get local issuer certificate`, the clone needs the
+Only use these steps if you deliberately keep a curl URL probe. If curl
+reports `unable to get local issuer certificate`, the clone needs the
 public CA that signed the service certificate. For Kubernetes, use a trusted
 kubeconfig on the host. Set `kubeconfig` to its path and `vm` to the campaign's
 instance name from `opsx-build lima list`. Check that the selected cluster's

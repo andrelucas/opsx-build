@@ -169,33 +169,60 @@ stage prompts, not a model invocation that is already running.
 
 ### Campaign network requirements
 
-A maintainer can create or edit `opsx-build.network.toml` at the campaign Git
-root. The runner reads it on each preflight, launch and resume, so editing it
-requires no new `autoconfigure` step.
+A maintainer can declare short dependency checks in `opsx-build.network.toml`
+at the campaign Git root. The runner reads it on each preflight, launch and
+resume. Changes require no new `autoconfigure` step.
+
+Use a named command check when a service needs its own client, credentials
+or trust settings. For example, this checks a cluster using the CA and
+credentials in the campaign's kubeconfig. Replace the example IP with the
+hostname or IP from its server URL.
+
+```toml
+[checks.kubernetes]
+command = ["kubectl", "--kubeconfig=.tools/cluster/kubeconfig", "get", "--raw=/readyz"]
+http_hosts = ["192.0.2.45"]
+timeout_seconds = 10
+```
+
+The command runs from the campaign root with the runner's environment,
+`PATH` and access controls. Supply the executable and each literal argument
+separately. There is no implicit shell or interactive input. Exit zero passes.
+The timeout defaults to 10 seconds and accepts 1–60 seconds per command.
+On failure the runner reports the check name, exit status or timeout and the
+last 4 KiB of each output stream. Keep secrets out of arguments and output.
+Review these commands before running a campaign, especially on a local host.
+Use `preflight --dry-run` to list the checks without executing them.
+
+Each check's optional `http_hosts` list requests campaign-wide HTTP(S) access
+to those hosts without probing them with curl. To replace a URL check, remove
+that URL from the top-level `[http_hosts]` table and delete its key if no
+URLs remain.
+For ordinary HTTP readiness, use that table by itself or alongside commands.
 
 ```toml
 [http_hosts]
-"kube.example.org" = ["https://kube.example.org:6443/readyz"]
+"api.example.org" = ["https://api.example.org/health"]
 "registry.example.org" = ["https://registry.example.org/v2/"]
 ```
 
 Under `[http_hosts]`, add one quoted key per lowercase hostname or IP address.
 Each key requests HTTP(S) proxy access to that host across its ports and paths.
 List one or more read-only probe URLs for the same host in the array. To move a
-service, change its URL and, if its address changed, rename the key too. Delete
-the entry to withdraw that campaign's request for the host.
+service, change its URL and, if its address changed, rename the key too. To
+withdraw a host request, remove it from the table and any command checks.
 
-Each probe must return 2xx to an unauthenticated GET at the specified port
+Each URL must return 2xx to an unauthenticated GET at the specified port
 and path. The check uses the runner's proxy and TLS trust settings and does
 not follow redirects. Credentials, query strings, fragments and wildcards are
 rejected. For Lima, edit the host checkout and sync it to the clone before
 testing. [Lima network configuration and private CAs](lima/README.md#campaign-network-access)
 
-Standalone `preflight`, launch and resume check the declared requirements
-before starting an agent. A failed probe reports the endpoint or capability
-and leaves the checkpoint in place. A cached contract review never skips these
-network checks. With only a network declaration, standalone preflight needs
-neither supplied contracts nor an agent connection.
+Standalone `preflight`, launch and resume run the URL checks first, then
+commands in name order, before starting an agent. The first failure stops
+preflight and leaves the checkpoint in place. A cached contract review never
+skips these checks. Standalone preflight can run them without supplied
+contracts or an agent connection.
 
 ### Implementing supplied contracts
 

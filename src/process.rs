@@ -1004,16 +1004,29 @@ pub fn probe_output(command: &mut Command, timeout: Duration) -> Result<std::pro
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
+    if wait_for_probe(&mut child, timeout)?.is_none() {
+        bail!("status probe timed out after {}s", timeout.as_secs());
+    }
+    Ok(child.wait_with_output()?)
+}
+
+/// None means the deadline expired and the process group was stopped.
+pub(crate) fn wait_for_probe(
+    child: &mut Child,
+    timeout: Duration,
+) -> Result<Option<std::process::ExitStatus>> {
     let started = std::time::Instant::now();
-    while child.try_wait()?.is_none() {
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(Some(status));
+        }
         if started.elapsed() >= timeout {
-            kill_stream_process(&mut child)?;
+            kill_stream_process(child)?;
             child.wait()?;
-            bail!("status probe timed out after {}s", timeout.as_secs());
+            return Ok(None);
         }
         thread::sleep(Duration::from_millis(20));
     }
-    Ok(child.wait_with_output()?)
 }
 
 #[cfg(unix)]
