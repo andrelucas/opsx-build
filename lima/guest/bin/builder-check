@@ -9,7 +9,8 @@ gopls version
 rustc --version
 node --version
 python --version
-python -c 'import boto3, yaml, psutil, requests'
+uv --version
+python3 -c 'import boto3, yaml, psutil, requests'
 java -version
 tlapm --version
 kubectl version --client

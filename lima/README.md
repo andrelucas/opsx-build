@@ -466,17 +466,18 @@ build of opsx-build inside the guest, use
 `mise install --force cargo:andrelucas/opsx-build`. Check the result with
 `mise exec -- builder-check` and stop the builder before cloning.
 
-Mise installs [the Python library list](guest/requirements.txt) with each
-new Python interpreter via `~/.default-python-packages`. Changes to the list
-apply on the next Python installation. Mise has [deprecated this feature](https://mise.jdx.dev/lang/python.html#default-python-packages)
-for removal in 2027.11.0. The builder check verifies imports.
+To add a Python library, edit [guest/requirements.txt](guest/requirements.txt)
+and run `mise run provision` on the base. Each guest bootstrap uses `uv pip`
+to install the listed libraries into mise's Python. Campaigns can import
+them with plain `python3` without activating a virtual environment.
+`builder-check` verifies the imports before the snapshot.
 
 ## Software included
 
 The campaign tools were inventoried on Amygdala on 19 November 2026:
 
 - Claude Code, Codex, OpenCode, OpenSpec, opsx-build and nono.
-- Rust/Cargo, Node/npm, Python with Boto3, PyYAML, psutil and requests, Java.
+- Rust/Cargo, Node/npm, Python with uv, Boto3, PyYAML, psutil and requests, Java.
 - Go, Buf, protoc, both Go generators, gopls, gotestsum and Dapper.
 - TLC, SANY, PlusCal, TLA+ XML/LaTeX tools and TLAPS with its backend provers.
 - Docker, kind and kubectl.

@@ -4,6 +4,7 @@ OPENSPEC_TELEMETRY = "0"
 [tools]
 node = "24"
 python = "3"
+uv = "latest"
 rust = "stable"
 "cargo:andrelucas/opsx-build" = { version = "latest", locked = true }
 java = "temurin-25"
@@ -29,6 +30,9 @@ url = "https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar
 checksum = "sha256:936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88"
 bin_path = "lib"
 bin = "tla2tools.jar"
+
+[tasks.bootstrap]
+run = "uv pip install --python {{ tools.python.path | quote }}/bin/python -r {{ mise_config_dir | quote }}/requirements.txt"
 
 [bootstrap.packages]
 "brew:andrelucas/tlapm/tlapm" = "latest"
@@ -107,7 +111,6 @@ groups = ["docker"]
 "~/campaigns" = {}
 
 [bootstrap.files]
-"~/.default-python-packages" = { source = "requirements.txt" }
 "~/.local/bin/opsx-campaign" = { source = "bin/opsx-campaign", mode = "0755" }
 "~/.local/bin/builder-check" = { source = "bin/builder-check", mode = "0755" }
 "~/.local/bin/tla-tool" = { source = "bin/tla-tool", mode = "0755" }
