@@ -5,6 +5,7 @@ OPENSPEC_TELEMETRY = "0"
 node = "24"
 python = "3"
 rust = "stable"
+"cargo:andrelucas/opsx-build" = { version = "latest", locked = true }
 java = "temurin-25"
 claude = "latest"
 codex = "latest"
@@ -30,6 +31,7 @@ bin_path = "lib"
 bin = "tla2tools.jar"
 
 [bootstrap.packages]
+"brew:andrelucas/tlapm/tlapm" = "latest"
 "apt:build-essential" = "latest"
 "apt:clang" = "latest"
 "apt:lld" = "latest"
@@ -74,6 +76,54 @@ bash = true
 [dotfiles]
 "~/.bash_profile/local-bin" = { line = 'export PATH="$HOME/.local/bin:$PATH"', position = "prepend" }
 "~/.bashrc/local-bin" = { line = 'export PATH="$HOME/.local/bin:$PATH"', position = "prepend" }
+"~/.local/bin/tlapm" = { source = "/home/linuxbrew/.linuxbrew/bin/tlapm" }
+"~/.local/bin/tlc" = { source = "~/.local/bin/tla-tool" }
+"~/.local/bin/sany" = { source = "~/.local/bin/tla-tool" }
+"~/.local/bin/pcal" = { source = "~/.local/bin/tla-tool" }
+"~/.local/bin/tla2xml" = { source = "~/.local/bin/tla-tool" }
+"~/.local/bin/tlatex" = { source = "~/.local/bin/tla-tool" }
+
+# Lima gives the guest user a primary group of the same name.
+[bootstrap.groups.docker]
+system = true
+
+[bootstrap.repeat.guest]
+for_each = 1
+
+[bootstrap.repeat.guest.users."{{ env.USER }}"]
+group = "{{ env.USER }}"
+groups = ["docker"]
+
+[bootstrap.directories]
+"~/.agents" = {}
+"~/.claude" = {}
+"~/.codex" = {}
+"~/.config/openspec" = {}
+"~/.docker" = {}
+"~/.kube" = {}
+"~/.local/share/campaign-builder" = {}
+"~/.local/state" = {}
+"~/.local/state/opencode" = {}
+"~/campaigns" = {}
+
+[bootstrap.files]
+"~/.default-python-packages" = { source = "requirements.txt" }
+"~/.local/bin/opsx-campaign" = { source = "bin/opsx-campaign", mode = "0755" }
+"~/.local/bin/builder-check" = { source = "bin/builder-check", mode = "0755" }
+"~/.local/bin/tla-tool" = { source = "bin/tla-tool", mode = "0755" }
+"~/.local/share/campaign-builder/network.json" = { source = "network.json" }
+
+[bootstrap.files."~/.config/openspec/config.json"]
+content = '''
+{
+  "profile": "custom",
+  "workflows": ["propose", "apply", "verify", "archive"]
+}
+'''
+
+[bootstrap.services.apparmor]
+state = "running"
+on_change = "reload"
 
 [bootstrap.services.docker]
 state = "running"
@@ -93,6 +143,7 @@ content = """
 """
 
 [bootstrap.files."/etc/apparmor.d/campaign-nono"]
+notify = ["apparmor"]
 content = """
 abi <abi/4.0>,
 include <tunables/global>
@@ -100,18 +151,3 @@ profile campaign-nono /home/*/.local/share/mise/installs/nono/**/nono flags=(unc
     userns,
 }
 """
-
-[tasks.bootstrap]
-description = "Finish the reusable campaign environment"
-run = [
-  'python -m pip install -r "$HOME/.local/share/campaign-builder/requirements.txt"',
-  'sudo usermod -aG docker "$USER"',
-  'sudo apparmor_parser -r /etc/apparmor.d/campaign-nono',
-  'install -m 0755 "$HOME/.local/share/campaign-builder/bin/"* "$HOME/.local/bin/"',
-  'mkdir -p "$HOME/campaigns" "$HOME/.agents" "$HOME/.claude" "$HOME/.codex" "$HOME/.local/state/opencode" "$HOME/.docker" "$HOME/.kube"',
-  'openspec config set profile custom',
-  "openspec config set workflows '[\"propose\",\"apply\",\"verify\",\"archive\"]'",
-  'for tool in tlc sany pcal tla2xml tlatex; do ln -sf "$HOME/.local/bin/tla-tool" "$HOME/.local/bin/$tool"; done',
-  'bash "$HOME/.local/share/campaign-builder/install-tlaps.sh"',
-  'bash "$HOME/.local/share/campaign-builder/build-opsx.sh"',
-]

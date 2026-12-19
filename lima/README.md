@@ -5,66 +5,51 @@ be cloned for Sirocco and other opsx-build campaigns. The base has no campaign
 checkout, agent credentials or host filesystem mounts. Linux files and Docker
 storage live on the VM disk.
 
-`lima.yaml` describes the VM. `guest/mise.toml` describes its tools and Ubuntu
-packages. The short scripts install Lima, prepare the base, and build opsx-build
-from a supplied source archive. Most base tools follow latest or stable releases.
-The Sirocco profile adds Peira, kapp, PD and TiKV 8.5.8. It selects the exact
-Go, Buf and generator versions required by Sirocco's checks. Installed tools
-are retained in the prepared images.
-The base bootstrap installs the TLAPS Linux bottle from
-`andrelucas/tlapm/tlapm`. Snapshots and clones reuse the installed proof
-manager and its bundled provers.
+## Build on Ludwig
 
-## Prepare the base on Ludwig
-
-From the opsx-build checkout on Maria, copy the builder scripts and a source
-archive to Ludwig.
+Run these commands from the opsx-build checkout on Ludwig. The host needs
+QEMU/KVM, Lima 2.3 or newer, and a recent [standalone mise binary](https://mise.jdx.dev/installing-mise.html)
+for Linux x86_64 on `PATH`. The same binary runs inside Ubuntu. On a host
+without Lima, `mise use -g lima` installs the CLI. Ensure `limactl` and
+`qemu-system-x86_64` are also on the launcher's `PATH`.
 
 ```sh
-rsync -a lima/ ludwig:~/campaign-builder/
-git archive --output=/tmp/opsx-build.tar HEAD
-scp /tmp/opsx-build.tar ludwig:~/campaign-builder/opsx-build.tar
+cd ~/git/opsx-build/lima
+mise trust
+mise run base
+mise run profile sirocco
 ```
 
-On Ludwig:
+Review the checkout before trusting it. The first build creates `campaign-base`.
+The second clones the stopped base into `campaign-sirocco`. Each runs the
+guest's `mise bootstrap`, restarts for Docker group membership, runs
+`builder-check`, then stops and takes a snapshot labelled with the VM name
+and UTC timestamp. Existing campaign clones keep their own installed tools.
 
-```sh
-cd ~/campaign-builder
-bash install-lima.sh
-bash create-base.sh "$PWD/opsx-build.tar" --cpus=8 --memory=16 --disk=100
-```
+### What goes into each image
 
-Memory and disk are in GiB. The defaults are 8 CPUs, 16 GiB RAM and a 100 GiB
-sparse virtual disk, declared in `lima.yaml`. The script forwards any resource
-flags to Lima. It refuses an existing `campaign-base`; it leaves
-the prepared base stopped and creates a `prepared` snapshot. Resource flags
-also work when cloning, so each campaign can have different allocations.
+- [lima.yaml](lima.yaml) selects Ubuntu 24.04, 8 CPUs, 16 GiB of RAM and
+  a 100 GiB sparse disk. To override resources at creation, use
+  `mise run base -- --cpus=12 --memory=24 --disk=150`. Individual campaign
+  clones can also use different CPU and memory settings.
+- [mise.toml](mise.toml) drives the Lima lifecycle and transfers the guest
+  configuration and mise executable. Keep credentials out of `guest/` because
+  its entire contents go into the reusable image.
+- [guest/config.toml](guest/config.toml) declares the shared packages,
+  services, account membership, files, links and tools. It installs the
+  [TLAPS bottle](https://github.com/andrelucas/homebrew-tlapm#install-with-mise)
+  through mise's brew backend. The Cargo backend builds opsx-build from
+  the default GitHub branch using its Cargo.lock. Local Rust edits are
+  not included. The build needs no source archive or credentials.
+- [profiles/sirocco.toml](profiles/sirocco.toml) adds Peira, kapp, PD and
+  TiKV 8.5.8 and selects Sirocco's Go, Buf and generator versions. It becomes
+  `~/.config/mise/config.local.toml` in that clone. Add a different
+  `profiles/NAME.toml` and run `mise run profile NAME` to create
+  `campaign-NAME` from the same base.
 
-Ludwig's existing QEMU/KVM is reused. Lima is installed under `~/.local`; its
-instances and caches stay in the user's home filesystem. Existing host Docker,
-Podman and Kubernetes stores are not used by the guest.
-
-## Prepare a Sirocco builder
-
-From `~/campaign-builder` on Ludwig, derive a builder from the stopped base.
-The Sirocco profile installs Peira from its Go module and verifies the Linux
-x86_64 kapp release against the SHA-256 in the profile. Both commands are on
-`PATH` in new clones. Their versions follow Sirocco's
-`integration/adapter_completion/fixture-tools.json`. The campaign supplies
-its own Kubernetes context and kubeconfig.
-
-```sh
-bash prepare-profile.sh campaign-base profiles/sirocco.toml campaign-sirocco
-```
-
-The helper installs the profile as `~/.config/mise/config.local.toml` in the
-new guest so its tool versions take precedence over the base defaults. It
-applies `[tools]` and `[bootstrap.packages]`, runs `builder-check`, and leaves
-the builder stopped with a `prepared` snapshot. When updating the base or
-profile, prepare a new builder name and use it for new campaigns.
-
-Base images built before the split still have PD and TiKV on disk. Build from
-the current base manifest to start with only the shared toolchain.
+Keep software and system configuration in guest or profile declarations.
+The host tasks should only manage VMs, transfer inputs and run the guest's
+bootstrap and checks.
 
 From a Sirocco campaign checkout on Ludwig, select that builder.
 
@@ -86,7 +71,7 @@ New guest checkouts keep the host directory name under a private staging
 directory. Inside the guest, the dashboard shows the title from the campaign
 context or falls back to the checkout directory name.
 The launcher inherits the base's architecture and uses its installed `mise`
-and `opsx-campaign` wrapper. The scripts above prepare the x86_64 base on
+and `opsx-campaign` wrapper. The tasks above prepare the x86_64 base on
 Ludwig. For Apple Silicon, the launcher can use a separately prepared arm64
 Ubuntu base with the tools that campaign needs.
 
@@ -470,25 +455,21 @@ Stop a clone with `limactl stop campaign-demo`. Start it again with
 
 ## Iterate on the base
 
-Start `campaign-base`, copy changed files from `guest/` into
-`~/.local/share/campaign-builder/`, and copy the updated `mise.toml` to
-`~/.config/mise/config.toml`. Run `mise bootstrap` inside the guest to install
-what is missing. Use `mise bootstrap --upgrade` when you deliberately want to
-refresh tools that follow latest/stable. Stop the base before cloning it.
+If initial provisioning stops after Lima creates `campaign-base`, correct
+the input and run `mise run provision` from this directory. This reapplies
+the guest configuration to that VM. Use it only on the builder. Existing
+snapshots are preserved.
 
-To rebuild opsx-build, copy a fresh `git archive` to `/tmp/opsx-build.tar` in
-the guest and run:
+To inspect the configuration in a running builder, use
+`mise bootstrap status` from the guest home directory. To refresh a Git
+build of opsx-build inside the guest, use
+`mise install --force cargo:andrelucas/opsx-build`. Check the result with
+`mise exec -- builder-check` and stop the builder before cloning.
 
-```sh
-mise exec -- bash ~/.local/share/campaign-builder/build-opsx.sh
-```
-
-The helper removes the supplied source and temporary compilation directory
-after installation. It installs the executable under `~/.local/bin`.
-
-The TLAPS installer uses Linuxbrew to fetch and install the bottle. It links
-`tlapm` into `~/.local/bin`. The builder policy grants the campaign process read
-access to the Linuxbrew prefix for the prover binaries and runtime libraries.
+Mise installs [the Python library list](guest/requirements.txt) with each
+new Python interpreter via `~/.default-python-packages`. Changes to the list
+apply on the next Python installation. Mise has [deprecated this feature](https://mise.jdx.dev/lang/python.html#default-python-packages)
+for removal in 2027.11.0. The builder check verifies imports.
 
 ## Software included
 

@@ -1,0 +1,35 @@
+# Host tasks only drive Lima. The guest owns its configuration.
+[tasks.base]
+description = "Create and prepare the shared Ubuntu builder"
+run = "limactl create --yes --name=campaign-base ./lima.yaml"
+depends_post = ["provision"]
+
+[tasks.provision]
+description = "Apply the guest manifest to an existing campaign-base"
+run = [
+  "limactl start --yes campaign-base",
+  "limactl shell --workdir=. campaign-base mkdir -p .config/mise .local/bin",
+  "limactl copy --backend=scp {{ mise_bin | quote }} campaign-base:.local/bin/mise",
+  "limactl copy --backend=scp -r guest/. campaign-base:.config/mise/",
+  { task = "prepare", args = ["campaign-base"] },
+]
+
+[tasks.profile]
+description = "Derive campaign-<profile> from the stopped base"
+usage = 'arg "<profile>"'
+run = [
+  'limactl clone --tty=false --start campaign-base "campaign-$usage_profile"',
+  'limactl copy --backend=scp "profiles/$usage_profile.toml" "campaign-$usage_profile:.config/mise/config.local.toml"',
+  { task = "prepare", args = ["campaign-{{ usage.profile }}"] },
+]
+
+[tasks.prepare]
+hide = true
+usage = 'arg "<vm>"'
+run = [
+  'limactl shell --workdir=. "$usage_vm" .local/bin/mise bootstrap --yes',
+  'limactl restart --yes "$usage_vm"',
+  'limactl shell --workdir=. "$usage_vm" .local/bin/mise exec -- builder-check',
+  'limactl stop "$usage_vm"',
+  'limactl snapshot create "$usage_vm" --tag "prepared-$usage_vm-{{ now() | date(format="%Y%m%d-%H%M%S") }}"',
+]
