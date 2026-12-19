@@ -459,6 +459,12 @@ separate from installing Docker, kind and kubectl; the base creates no cluster.
 The nono policy applies to the campaign process tree; container networking is
 managed by Docker.
 
+When stdin and stderr are terminals, `opsx-campaign` sends nono's diagnostic
+logs to `~/.local/state/nono/opsx-campaign.log` in the guest so warnings cannot
+overwrite the dashboard. It respects `XDG_STATE_HOME` and an explicit
+`NONO_LOG_FILE`. Unattended runs keep their usual stderr output. The live
+audit and the network denial report on failure are unchanged.
+
 Stop a clone with `limactl stop campaign-demo`. Start it again with
 `limactl start campaign-demo`; the installed tools and campaign work remain.
 
