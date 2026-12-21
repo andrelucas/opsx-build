@@ -47,6 +47,12 @@ and UTC timestamp. Existing campaign clones keep their own installed tools.
   `profiles/NAME.toml` and run `mise run profile NAME` to create
   `campaign-NAME` from the same base.
 
+Only the Sirocco profile allows Docker to use Ludwig's plain HTTP development
+registry at `192.168.1.45:5001`. Mise merges that address into
+`insecure-registries` in `/etc/docker/daemon.json`, preserving other settings.
+When the file changes, mise checks it with `dockerd --validate` before
+restarting Docker. Use this registry only on the trusted development network.
+
 Keep software and system configuration in guest or profile declarations.
 The host tasks should only manage VMs, transfer inputs and run the guest's
 bootstrap and checks.

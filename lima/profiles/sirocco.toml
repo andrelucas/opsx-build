@@ -21,3 +21,19 @@ url = "https://tiup-mirrors.pingcap.com/pd-v8.5.8-linux-amd64.tar.gz"
 [tools."http:tikv"]
 version = "8.5.8"
 url = "https://tiup-mirrors.pingcap.com/tikv-v8.5.8-linux-amd64.tar.gz"
+
+# Ludwig's development registry serves plain HTTP. Keep other daemon settings.
+[bootstrap.files."/etc/docker/daemon.json"]
+template = true
+notify = ["docker"]
+content = '''
+{% set source = "-n" -%}
+{% if target is file %}{% set source = target %}{% endif -%}
+{{ exec(command=`jq -e '.["insecure-registries"] |= (. + ["192.168.1.45:5001"] | unique)' ` ~ source) }}
+'''
+
+[bootstrap.services.docker]
+state = "running"
+enabled = true
+on_change = "restart"
+restart_when = { run = "dockerd --validate --config-file=/etc/docker/daemon.json", timeout = "5s", interval = "1s" }
