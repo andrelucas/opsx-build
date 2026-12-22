@@ -5,9 +5,9 @@ buf = "1.73.0"
 protoc-gen-go = "1.36.12"
 protoc-gen-go-grpc = "1.6.2"
 
-# Match Sirocco's integration/adapter_completion/fixture-tools.json.
-"go:github.com/andrelucas/peira" = "v0.0.0-20261212090635-dde68a938cbc"
+"go:github.com/andrelucas/peira" = "v0.0.0-20261222110949-b46d0eeb8b8c"
 
+# Match Sirocco's integration/adapter_completion/fixture-tools.json.
 [tools."http:kapp"]
 version = "0.66.3"
 url = "https://github.com/carvel-dev/kapp/releases/download/v0.66.3/kapp-linux-amd64"
