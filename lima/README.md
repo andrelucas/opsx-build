@@ -184,8 +184,20 @@ Host-only files and host Git configuration are preserved. Conflicting files,
 divergent commits or incompatible staged edits stop the export before publication.
 Clones prepared with older launchers use the host commit as their initial baseline.
 If the origin of a changed, untracked input is ambiguous, export reports the path.
-When the VM generates a new `.git/opsx-build/contract-preflight.json`, its report
-replaces an earlier preflight report in the host checkout.
+
+When both sides regenerate `.git/opsx-build/contract-preflight.json`, export
+takes the VM's copy. The same rule applies to two kinds of generated files
+if Git ignores them in both checkouts.
+
+- Python bytecode directly inside `__pycache__/` directories (`*.pyc`).
+- Readiness reports at `.tools/<check>-preflight/result.json` for command checks
+  declared in the host's `opsx-build.network.toml`. Replace underscores in the
+  check name with hyphens. For example, `[checks.native_access]` corresponds to
+  `.tools/native-access-preflight/result.json`.
+
+Both copies must be regular files. Export preserves host-only changes.
+Conflicts involving tracked files, symlinks or other ignored files such as
+kubeconfigs still stop export and cleanup.
 
 ### Campaign network access
 

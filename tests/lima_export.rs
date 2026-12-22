@@ -217,6 +217,149 @@ fn first_export_from_an_older_clone_collects_the_guest_preflight_report() {
 }
 
 #[test]
+fn regenerated_readiness_receipt_and_bytecode_export_before_cleanup() {
+    let f = Fixture::new();
+    let receipt = ".tools/native-access-preflight/result.json";
+    let caches = [
+        "checks/__pycache__/environment.cpython-315.pyc",
+        "checks/__pycache__/run_native.cpython-315.pyc",
+    ];
+    fs::write(
+        f.guest.join(".gitignore"),
+        "/.tools/\n__pycache__/\n*.pyc\n",
+    )
+    .unwrap();
+    fs::write(
+        f.guest.join("opsx-build.network.toml"),
+        "[checks.native_access]\ncommand = ['python3', 'checks/check_native_access.py']\n",
+    )
+    .unwrap();
+    fs::create_dir_all(f.guest.join(".tools/native-access-preflight")).unwrap();
+    fs::create_dir_all(f.guest.join("checks/__pycache__")).unwrap();
+    fs::write(f.guest.join(receipt), "initial receipt").unwrap();
+    f.ok();
+
+    // Both environments re-ran preflight, creating bytecode at different roots.
+    for (root, runtime) in [(&f.host, "podman"), (&f.guest, "docker")] {
+        fs::write(root.join(receipt), format!(r#"{{"runtime":"{runtime}"}}"#)).unwrap();
+        for path in caches {
+            fs::write(root.join(path), root.as_os_str().as_encoded_bytes()).unwrap();
+        }
+    }
+    fs::set_permissions(f.host.join(".tools"), fs::Permissions::from_mode(0o700)).unwrap();
+    let exported = f.export(&["--cleanup"]);
+    assert!(exported.status.success(), "{exported:?}");
+    for path in [receipt, caches[0], caches[1]] {
+        assert_eq!(
+            fs::read(f.host.join(path)).unwrap(),
+            fs::read(f.guest.join(path)).unwrap()
+        );
+    }
+    assert_eq!(
+        fs::metadata(f.host.join(".tools"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o700
+    );
+    assert!(f.root.join("deleted").exists());
+}
+
+#[test]
+fn generated_file_rule_preserves_host_edits_and_unrelated_conflicts() {
+    let f = Fixture::new();
+    let cache = "checks/__pycache__/test.cpython-315.pyc";
+    let receipt = ".tools/health-check-preflight/result.json";
+    let tracked = "checks/__pycache__/tracked.pyc";
+    fs::write(
+        f.guest.join(".gitignore"),
+        "/.tools/\n__pycache__/\n*.pyc\n",
+    )
+    .unwrap();
+    fs::write(
+        f.guest.join("opsx-build.network.toml"),
+        "[checks.health_check]\ncommand = ['true']\n",
+    )
+    .unwrap();
+    fs::create_dir_all(f.guest.join("checks/__pycache__")).unwrap();
+    fs::create_dir_all(f.guest.join(".tools/health-check-preflight")).unwrap();
+    fs::write(f.guest.join(tracked), "input").unwrap();
+    git(&f.guest, &["add", "-f", tracked]);
+    git(&f.guest, &["commit", "-qm", "tracked fixture"]);
+    fs::write(f.guest.join(receipt), "original").unwrap();
+    f.ok();
+    fs::write(f.host.join(receipt), "local run").unwrap();
+    f.ok();
+    assert_eq!(
+        fs::read_to_string(f.host.join(receipt)).unwrap(),
+        "local run"
+    );
+
+    // A guest-only declaration cannot opt a host file into replacement.
+    fs::write(
+        f.guest.join("opsx-build.network.toml"),
+        "[checks.health_check]\ncommand = ['true']\n[checks.unrelated]\ncommand = ['true']\n",
+    )
+    .unwrap();
+    let conflicts = [
+        ".tools/cluster/kubeconfig",
+        ".tools/unrelated-preflight/result.json",
+        "checks/__pycache__/source.py",
+        "checks/fixture.pyc",
+        tracked,
+    ];
+    for path in conflicts {
+        for root in [&f.host, &f.guest] {
+            fs::create_dir_all(root.join(path).parent().unwrap()).unwrap();
+            fs::write(root.join(path), root.as_os_str().as_encoded_bytes()).unwrap();
+        }
+    }
+    fs::write(f.host.join(cache), "host cache").unwrap();
+    symlink("../../input", f.guest.join(cache)).unwrap();
+    fs::write(f.guest.join(receipt), "new VM run").unwrap();
+    let blocked = f.export(&["--cleanup"]);
+    assert!(!blocked.status.success());
+    let message = String::from_utf8_lossy(&blocked.stderr);
+    for path in conflicts.into_iter().chain([cache]) {
+        assert!(message.contains(path), "{message}");
+    }
+    assert!(!message.contains(receipt), "{message}");
+    assert_eq!(
+        fs::read_to_string(f.host.join(receipt)).unwrap(),
+        "local run"
+    );
+    assert!(!f.root.join("lifecycle").exists());
+}
+
+#[test]
+fn nonignored_readiness_reports_and_bytecode_remain_inputs() {
+    let f = Fixture::new();
+    let paths = [
+        ".tools/health-preflight/result.json",
+        "checks/__pycache__/input.pyc",
+    ];
+    for root in [&f.host, &f.guest] {
+        fs::write(root.join(".gitignore"), "!*.pyc\n!__pycache__/\n!.tools/\n").unwrap();
+        fs::write(
+            root.join("opsx-build.network.toml"),
+            "[checks.health]\ncommand = ['true']\n",
+        )
+        .unwrap();
+        for path in paths {
+            fs::create_dir_all(root.join(path).parent().unwrap()).unwrap();
+            fs::write(root.join(path), root.as_os_str().as_encoded_bytes()).unwrap();
+        }
+    }
+    let blocked = f.export(&[]);
+    assert!(!blocked.status.success());
+    let message = String::from_utf8_lossy(&blocked.stderr);
+    for path in paths {
+        assert!(message.contains(path), "{message}");
+    }
+}
+
+#[test]
 fn conflicts_leave_both_working_copies_and_host_ref_intact() {
     let f = Fixture::new();
     let original = git(&f.host, &["rev-parse", "HEAD"]);

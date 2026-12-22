@@ -157,6 +157,10 @@ impl Requirements {
     pub fn is_empty(&self) -> bool {
         self.http_hosts.is_empty() && self.checks.is_empty()
     }
+
+    pub fn check_names(&self) -> impl Iterator<Item = &str> {
+        self.checks.keys().map(String::as_str)
+    }
 }
 
 fn endpoint(raw: &str) -> Result<Url> {

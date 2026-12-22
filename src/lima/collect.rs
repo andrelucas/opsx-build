@@ -12,6 +12,7 @@ use std::{
 pub(super) use sync::sync;
 
 use anyhow::{Context, Result, bail, ensure};
+use opsx_build::network::Requirements;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -241,7 +242,27 @@ fn differences(paths: &[PathBuf]) -> String {
         .join(", ")
 }
 
-fn merged(base: &Files, host: &Files, guest: &Files) -> Result<Files> {
+fn generated_output(path: &Path, checks: &Requirements) -> bool {
+    let Some(dir) = path.parent() else {
+        return false;
+    };
+    if dir.ends_with("__pycache__") && !path.starts_with(".git") {
+        return path.extension() == Some(OsStr::new("pyc"));
+    }
+    dir.parent() == Some(Path::new(".tools"))
+        && path.ends_with("result.json")
+        && checks.check_names().any(|name| {
+            let folder = format!("{}-preflight", name.replace('_', "-"));
+            dir.file_name() == Some(OsStr::new(&folder))
+        })
+}
+
+fn merged(
+    base: &Files,
+    host: &Files,
+    guest: &Files,
+    prefer_guest: impl Fn(&Path) -> bool,
+) -> Result<Files> {
     let mut next = host.clone();
     let mut conflicts = Vec::new();
     for path in keys(base, guest) {
@@ -262,7 +283,7 @@ fn merged(base: &Files, host: &Files, guest: &Files) -> Result<Files> {
                 path.display()
             );
         }
-        if host.get(path) != old {
+        if host.get(path) != old && !prefer_guest(path) {
             conflicts.push(path.clone());
             continue;
         }
@@ -630,36 +651,41 @@ fn plan(instance: &str, guest_dir: &str, repo: &Path, stage: &Path, anchor: &Pat
     prepare_donor(&guest, repo)?;
     let before = stage.join("before");
     copy_checkout(repo, &before, &[])?;
-    let mut old: Baseline = match fs::read(anchor) {
+    let old: Baseline = match fs::read(anchor) {
         Ok(data) => serde_json::from_slice(&data)?,
         Err(e) if e.kind() == ErrorKind::NotFound => legacy_base(&before, stage, "HEAD")?,
         Err(e) => return Err(e.into()),
     };
     let local = scan(&before, false)?;
-    let incoming = Baseline {
-        files: scan(&guest, false)?,
-        index: index(&guest)?,
-        index_tree: None,
-        inputs: Some(sync::inputs(&guest)?),
-    };
+    let local_inputs = sync::inputs(&before)?;
+    let guest_inputs = sync::inputs(&guest)?;
+    let incoming = scan(&guest, false)?;
     fs::write(
         stage.join("guest-signature"),
-        signature_from_files(&guest, &incoming.files, false)?,
+        signature_from_files(&guest, &incoming, false)?,
     )?;
-    // Preflight regenerates this cache in each checkout. When both have a
-    // regular report and the guest has a new result, collect the guest's copy.
-    let report = Path::new(".git/opsx-build/contract-preflight.json");
-    if incoming.files.get(report) != old.files.get(report)
-        && let Some(local_report) = local.get(report)
-        && fs::symlink_metadata(before.join(report)).is_ok_and(|m| m.is_file())
-        && fs::symlink_metadata(guest.join(report)).is_ok_and(|m| m.is_file())
-    {
-        old.files.insert(report.to_owned(), local_report.clone());
-    }
-    let wanted = merged(&old.files, &local, &incoming.files)?;
+    // Only the host can designate readiness reports. A missing or invalid
+    // manifest gives no report exceptions and must not prevent recovery.
+    let checks = Requirements::read(&before).unwrap_or_default();
+    let wanted = merged(&old.files, &local, &incoming, |path| {
+        let report = path == Path::new(".git/opsx-build/contract-preflight.json");
+        let generated = generated_output(path, &checks)
+            && !local_inputs.contains(path)
+            && !guest_inputs.contains(path)
+            && !old
+                .inputs
+                .as_ref()
+                .is_some_and(|inputs| inputs.contains(path));
+        (report || generated)
+            && local.contains_key(path)
+            && incoming.contains_key(path)
+            && fs::symlink_metadata(before.join(path)).is_ok_and(|m| m.is_file())
+            && fs::symlink_metadata(guest.join(path)).is_ok_and(|m| m.is_file())
+    })?;
+    let guest_index = index(&guest)?;
     let local_index = index(&before)?;
     ensure!(
-        local_index == old.index || local_index == incoming.index,
+        local_index == old.index || local_index == guest_index,
         "host staging area has changed; preserve those staged edits before exporting"
     );
     // Only the host's Git administration is carried forward. The staged guest
@@ -675,8 +701,10 @@ fn plan(instance: &str, guest_dir: &str, repo: &Path, stage: &Path, anchor: &Pat
     import_git(&guest, &admin)?;
     // Keep the exported index tree in the host object database for a later sync.
     let incoming = Baseline {
+        files: incoming,
+        index: guest_index,
         index_tree: Some(git_text(&admin, &["write-tree"])?),
-        ..incoming
+        inputs: Some(guest_inputs),
     };
     apply(&incoming.files, &wanted, &before, &guest)?;
     let donor = stage.join("donor-git");
@@ -749,7 +777,7 @@ pub(super) fn export(
     let _index_lock = IndexLock(lock_path);
     if !stage.join("publishing").exists() {
         // If the host changed while copying the guest, report it before the first write.
-        if let Err(error) = merged(&old, &scan(repo, true)?, &new) {
+        if let Err(error) = merged(&old, &scan(repo, true)?, &new, |_| false) {
             fs::remove_dir_all(&stage)?;
             return Err(error);
         }
