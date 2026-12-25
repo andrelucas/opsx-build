@@ -699,6 +699,78 @@ fn completed_summary_clock_is_preserved_across_resume() {
 }
 
 #[test]
+fn explicit_and_legacy_global_limits_still_cover_implementation() {
+    let legacy = serde_json::from_str::<Policy>(r#"{"max_requests_per_stage":12}"#).unwrap();
+    let f = Fixture::new(legacy);
+    let path = f.root.join("policy.json");
+    let mut usage = request(&f.root, "Apply");
+    usage.context.stage = Some("Apply".into());
+    let guard = f.run.open(None).unwrap();
+    guard.before_request(&usage).unwrap();
+    guard.record_usage(&usage);
+    assert_eq!(f.ledger().stage_request_limit(), 12);
+    drop(guard);
+
+    for (contents, expected) in [
+        (r#"{"max_request_seconds":120}"#, 48),
+        (r#"{"max_requests_per_stage":12}"#, 12),
+        (r#"{"max_requests_per_stage":20}"#, 20),
+        (
+            r#"{"max_requests_per_stage":8,"max_apply_repair_requests":24}"#,
+            24,
+        ),
+    ] {
+        fs::write(&path, contents).unwrap();
+        let policy = Policy::load(Some(&path), false).unwrap();
+        let _guard = f.run.open(Some(policy)).unwrap();
+        let ledger = f.ledger();
+        assert_eq!(ledger.stage_request_limit(), expected, "{contents}");
+        assert_eq!(ledger.stage_requests, 1);
+    }
+}
+
+#[test]
+fn storage_classes_continuations_have_a_finite_stage_specific_allowance() {
+    for (stage, limit) in [
+        ("Apply", 48),
+        ("Repair", 48),
+        ("Verify", 12),
+        ("Propose", 12),
+    ] {
+        let f = Fixture::new(Policy::load(None, true).unwrap());
+        let guard = f.run.open(None).unwrap();
+        let mut usage = request(&f.root, "storage-classes-phase-one");
+        usage.context.stage = Some(stage.into());
+        usage.context.change = Some("0003-copy-values-rollout".into());
+        usage.outcome = "incomplete".into();
+        // Both affected Apply stages returned INCOMPLETE twelve times.
+        for _ in 0..12 {
+            usage.id = uuid::Uuid::new_v4().to_string();
+            guard.before_request(&usage).unwrap();
+            guard.record_usage(&usage);
+        }
+        drop(guard);
+        let guard = f.run.open(None).unwrap();
+        for _ in 12..limit {
+            usage.id = uuid::Uuid::new_v4().to_string();
+            guard.before_request(&usage).unwrap();
+            guard.record_usage(&usage);
+        }
+        let error = guard.before_control_request(&usage).unwrap_err();
+        assert!(is_stop(&error));
+        assert!(
+            error
+                .to_string()
+                .contains(&format!("stage requests: {limit}/{limit}"))
+        );
+        let report = f.report();
+        assert_eq!(report["trigger"], "request_limit");
+        assert_eq!(report["trend"]["stage_requests"], limit);
+        assert_eq!(report["trend"]["stage_request_limit"], limit);
+    }
+}
+
+#[test]
 fn request_allowance_covers_retries_and_compaction_and_survives_resume_and_policy_changes() {
     let f = Fixture::new(Policy {
         max_requests_per_stage: 2,
@@ -849,7 +921,11 @@ fn replan_allowance_stops_before_recovery_and_independent_progress_replenishes_i
 fn policy_limits_are_validated_and_concurrent_resume_cannot_double_spend_the_allowance() {
     let f = Fixture::new(Policy::default());
     let path = f.root.join("policy.json");
-    for invalid in [r#"{"max_no_progress_reviews":0}"#, r#"{"max_cost_usd":1}"#] {
+    for invalid in [
+        r#"{"max_no_progress_reviews":0}"#,
+        r#"{"max_cost_usd":1}"#,
+        r#"{"max_apply_repair_requests":0}"#,
+    ] {
         fs::write(&path, invalid).unwrap();
         assert!(Policy::load(Some(&path), false).is_err());
     }
@@ -995,6 +1071,7 @@ fn corpus_capture_preserves_watchdog_check_extension_and_its_expiry() {
 
 fn classifier_fixture(
     fixture: &Fixture,
+    stage: &str,
     mode: crate::cli::TimeoutClassifier,
     action: &str,
     citation: usize,
@@ -1021,7 +1098,8 @@ fn classifier_fixture(
     let guard = std::sync::Arc::new(guard);
     let ui = RecordingUi::default();
     ui.set_operating_policy(guard.clone()).unwrap();
-    let usage = request(&fixture.root, "quiet measurement");
+    let mut usage = request(&fixture.root, "quiet measurement");
+    usage.context.stage = Some(stage.into());
     guard.before_request(&usage).unwrap();
     age_request(&guard, 3595);
     guard.observe_agent(
@@ -1034,9 +1112,35 @@ fn classifier_fixture(
 }
 
 #[test]
+fn timeout_classifier_shares_the_apply_allowance_beyond_request_twelve() {
+    for (spent, extended) in [(12, true), (48, false)] {
+        let fixture = Fixture::new(Policy::default());
+        let (ui, guard) = classifier_fixture(
+            &fixture,
+            "Apply",
+            crate::cli::TimeoutClassifier::On,
+            "EXTEND",
+            0,
+        );
+        guard.ledger.lock().unwrap().stage_requests = spent;
+        assert_eq!(guard.poll_with_ui(&ui).is_ok(), extended);
+        assert_eq!(
+            guard.ledger.lock().unwrap().stage_requests,
+            spent + u32::from(extended)
+        );
+    }
+}
+
+#[test]
 fn timeout_classifier_grants_only_one_interval_and_keeps_hard_limits() {
     let fixture = Fixture::new(Policy::default());
-    let (ui, guard) = classifier_fixture(&fixture, crate::cli::TimeoutClassifier::On, "EXTEND", 0);
+    let (ui, guard) = classifier_fixture(
+        &fixture,
+        "Verify",
+        crate::cli::TimeoutClassifier::On,
+        "EXTEND",
+        0,
+    );
     guard.poll_with_ui(&ui).unwrap();
     assert_eq!(fixture.ledger().stage_requests, 2);
     assert!(guard.remaining_request_time().as_secs() >= 899);
@@ -1072,7 +1176,7 @@ fn timeout_classifier_preserves_stops_and_request_budget() {
             max_requests_per_stage: slots,
             ..Policy::default()
         });
-        let (ui, guard) = classifier_fixture(&fixture, mode, action, citation);
+        let (ui, guard) = classifier_fixture(&fixture, "Verify", mode, action, citation);
         assert!(is_stop(&guard.poll_with_ui(&ui).unwrap_err()));
         assert_eq!(fixture.report()["trigger"], "request_timeout");
         assert_eq!(fixture.ledger().stage_requests, spent);

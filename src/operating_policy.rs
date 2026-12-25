@@ -26,6 +26,9 @@ pub(crate) struct Policy {
     pub max_no_progress_reviews: u32,
     pub max_recurring_finding_reviews: u32,
     pub max_requests_per_stage: u32,
+    // Saved policies predating split limits used one ceiling for all stages.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_apply_repair_requests: Option<u32>,
     pub max_replans_without_verified_progress: u32,
     pub max_request_seconds: u64,
     pub request_progress_grace_seconds: Option<u64>,
@@ -45,6 +48,7 @@ impl Policy {
             max_no_progress_reviews: 2,
             max_recurring_finding_reviews: 2,
             max_requests_per_stage: 12,
+            max_apply_repair_requests: Some(48),
             max_replans_without_verified_progress: 2,
             max_request_seconds: 3600,
             request_progress_grace_seconds: Some(if frontier_worker { 30 * 60 } else { 15 * 60 }),
@@ -61,17 +65,21 @@ impl Policy {
         let bytes = fs::read(path)?;
         let mut policy: Self = serde_json::from_slice(&bytes)
             .with_context(|| format!("invalid operating policy {}", path.display()))?;
-        // An explicit 900 or null must win even when selecting frontier defaults.
-        if frontier_worker
-            && serde_json::from_slice::<serde_json::Value>(&bytes)?
-                .get("request_progress_grace_seconds")
-                .is_none()
+        let supplied: serde_json::Value = serde_json::from_slice(&bytes)?;
+        // An explicit global limit, including 12, applies to every stage.
+        if supplied.get("max_requests_per_stage").is_none()
+            && supplied.get("max_apply_repair_requests").is_none()
         {
+            policy.max_apply_repair_requests = defaults.max_apply_repair_requests;
+        }
+        // An explicit 900 or null must win even when selecting frontier defaults.
+        if frontier_worker && supplied.get("request_progress_grace_seconds").is_none() {
             policy.request_progress_grace_seconds = defaults.request_progress_grace_seconds;
         }
         if policy.max_no_progress_reviews == 0
             || policy.max_recurring_finding_reviews == 0
             || policy.max_requests_per_stage == 0
+            || policy.max_apply_repair_requests == Some(0)
             || policy.max_replans_without_verified_progress == 0
             || policy.max_request_seconds == 0
             || policy.request_progress_grace_seconds == Some(0)
@@ -145,6 +153,9 @@ struct Ledger {
     active_time_has_gap: bool,
     requests: BTreeMap<String, Request>,
     stage_key: String,
+    // The checkpoint can advance before the next request resets the counter.
+    #[serde(default)]
+    request_stage: Option<String>,
     stage_requests: u32,
     change: Option<String>,
     next_stage: String,
@@ -167,6 +178,15 @@ struct Ledger {
 }
 
 impl Ledger {
+    fn stage_request_limit(&self) -> u32 {
+        if matches!(self.request_stage.as_deref(), Some("Apply" | "Repair"))
+            && let Some(limit) = self.policy.max_apply_repair_requests
+        {
+            return limit;
+        }
+        self.policy.max_requests_per_stage
+    }
+
     fn register_request(&mut self, usage: &UsageRecord) {
         self.stage_requests += 1;
         let request = self
@@ -234,6 +254,7 @@ impl Run {
                 active_time_has_gap: false,
                 requests: BTreeMap::new(),
                 stage_key: String::new(),
+                request_stage: None,
                 stage_requests: 0,
                 change: None,
                 next_stage: String::new(),
@@ -330,6 +351,7 @@ impl Guard {
                 );
             }
             ledger.stage_key.clear();
+            ledger.request_stage = None;
             ledger.stage_requests = 0;
             ledger.no_progress = 0;
             ledger.unassessable = 0;
@@ -466,7 +488,8 @@ impl Guard {
                 ledger.stage_key = key;
                 ledger.stage_requests = 0;
             }
-            if ledger.stage_requests >= ledger.policy.max_requests_per_stage {
+            ledger.request_stage.clone_from(&usage.context.stage);
+            if ledger.stage_requests >= ledger.stage_request_limit() {
                 drop(ledger);
                 return self.stop("request_limit", "the stage exhausted its request allowance without reaching its next durable stage result");
             }
@@ -1180,7 +1203,8 @@ impl Guard {
             "trend": {"no_progress_reviews": ledger.no_progress, "unassessable_review_transitions": ledger.unassessable,
                 "repeated_partial_reviews": ledger.repeated_partial_reviews,
                 "reopened_finding_rounds": ledger.recurrences,
-                "replans_without_verified_progress": ledger.replans_without_progress, "stage_requests": ledger.stage_requests},
+                "replans_without_verified_progress": ledger.replans_without_progress, "stage_requests": ledger.stage_requests,
+                "stage_request_limit": ledger.stage_request_limit()},
             "unresolved_requests": ledger.unresolved, "recommended_next_action": action,
             "cancellation_notes": ledger.cancellation_notes,
             "preserved": "checkpoint, candidate work, protected inputs, findings, check/review logs and recovery baselines",
@@ -1242,7 +1266,7 @@ impl Guard {
             ledger.repeated_partial_reviews,
             ledger.policy.max_no_progress_reviews,
             ledger.stage_requests,
-            ledger.policy.max_requests_per_stage,
+            ledger.stage_request_limit(),
             ledger.replans_without_progress,
             ledger.policy.max_replans_without_verified_progress
         );

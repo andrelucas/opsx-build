@@ -18,6 +18,7 @@ output/provider retry, remediation and capacity-recovery limits still apply.
 | `max_no_progress_reviews` | 2 | Bounds three separate counts after a baseline review. These cover repair/review transitions without an independent closure, transitions with unassessable evidence, and fresh Verify sessions repeating the same partial review. |
 | `max_recurring_finding_reviews` | 2 | Reopening rounds for the same independently closed finding within a change. Other closures cannot disguise repeated regression of that finding. |
 | `max_requests_per_stage` | 12 | Runner-dispatched backend requests for a stage/change, including continuations, compatibility retries, timeout classifier calls and billable compaction/naming operations. |
+| `max_apply_repair_requests` | 48 | Separate allowance for each Apply or Repair stage when using the defaults. An explicit `max_requests_per_stage` applies to these stages too unless you also set this field. |
 | `max_replans_without_verified_progress` | 2 | Capacity-recovery attempts without an intervening independent Verify/acceptance milestone. Checked before restoring a candidate's baseline. |
 | `max_request_seconds` | 3600 | Initial allowance for a model request. Apply/Repair also reassess observed progress. |
 | `request_progress_grace_seconds` | 900, or 1800 with `--frontier-worker` | Reassessment window after fresh implementation or check observations in Apply/Repair. |
@@ -33,6 +34,12 @@ Repeated unassessable outcomes reach the same allowance with a distinct
 `review_evidence_gap` stop: consolidate independent reporting before another
 product repair. Missing evidence is not proof of waste or a product defect.
 Request and existing recovery bounds still apply.
+
+The request limits apply to all worker types. The progress watchdog can give a
+running request more time. Each new continuation still spends a request, so a
+worker that repeatedly returns early cannot loop indefinitely. The stop report
+shows the count and the applicable limit in `trend.stage_requests` and
+`trend.stage_request_limit`.
 
 An explicit `INCOMPLETE` result means authorized work remains without an external
 decision or input. The runner continues automatically under the existing stage
@@ -229,9 +236,11 @@ contract and limits, with policy preflight before its rollback.
 
 ## Selecting and changing limits
 
-A JSON file can override any default; omitted properties retain the documented
-defaults. All numeric limits must be positive, and unknown properties are rejected.
-For example:
+A JSON file can override the defaults. All numeric limits must be positive,
+and unknown properties are rejected. To change only Apply and Repair, use
+`{"max_apply_repair_requests": 64}`. Verify and the other stages keep 12 requests
+each. To give every stage the same limit, set only `max_requests_per_stage`.
+The following policy allows eight requests per stage, including Apply and Repair.
 
 ```json
 {
@@ -242,9 +251,11 @@ For example:
 ```
 
 Select it for a new run with `--operating-policy PATH`. It may also be saved as a
-normal argv setting in `opsx-build.md`. The run stores the selected values;
-changing that file's contents does not silently change an existing run's policy.
-An explicit override on resume authorizes a policy revision:
+normal argv setting in `opsx-build.md`. The run stores the selected values.
+Plain `--resume` preserves them, including a previous 12-request limit for
+Apply and Repair. An explicit `--resume --operating-policy PATH` loads the
+replacement policy with current defaults for omitted settings and keeps
+requests already spent.
 
 ```sh
 opsx-build --repo /path/to/project --resume \

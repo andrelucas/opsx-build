@@ -738,7 +738,7 @@ done
         let run = Run::new(
             &directory,
             Policy {
-                max_requests_per_stage: 1,
+                max_apply_repair_requests: Some(1),
                 ..Policy::default()
             },
             &ui,

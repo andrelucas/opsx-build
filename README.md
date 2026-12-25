@@ -853,10 +853,11 @@ By default, two consecutive fresh sessions repeating the baseline partial
 review on unchanged inputs stop at Verify. The stop report names the open
 findings and unfinished areas. A maintainer can direct an actionable finding
 to Repair with `--resume --direction`. See the [operating policy](docs/operating-policy.md).
-Each dispatch is recorded as `incomplete` in usage and consumes the existing
-cumulative stage allowance (default 12 requests). Exhaustion stops with the
-remaining work, evidence paths and required intervention; plain `--resume` cannot
-reset that allowance. `BLOCKED` always stops immediately and is never reclassified
+Each unfinished dispatch is recorded as `incomplete` in usage and counts toward
+the stage allowance. New runs allow 48 requests each for Apply and Repair and
+12 for each other stage, including Verify. Exhaustion stops with the remaining
+work, evidence paths and required intervention. Plain `--resume` preserves both
+the saved limits and the count. `BLOCKED` always stops immediately and is never reclassified
 from its summary wording. Verification continuations remain review-only;
 unfinished coverage cannot authorize Repair or acceptance. Missing terminal
 results retain their separate one-continuation protocol-recovery rule.

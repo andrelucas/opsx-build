@@ -286,7 +286,7 @@ impl Guard {
         let session = uuid::Uuid::new_v4().to_string();
         let budget = {
             let ledger = self.ledger.lock().unwrap();
-            if ledger.stage_requests >= ledger.policy.max_requests_per_stage {
+            if ledger.stage_requests >= ledger.stage_request_limit() {
                 return Ok(Assessment::unavailable(
                     "No stage request remains for a classifier call",
                 ));

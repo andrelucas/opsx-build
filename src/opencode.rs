@@ -2298,7 +2298,7 @@ mod tests {
         let run = Run::new(
             &repo,
             Policy {
-                max_requests_per_stage: 1,
+                max_apply_repair_requests: Some(1),
                 ..Policy::default()
             },
             &ui,
